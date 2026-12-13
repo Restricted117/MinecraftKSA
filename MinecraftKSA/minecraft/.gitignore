@@ -1,0 +1,2 @@
+#ignore dlls because you can build them
+.dll
