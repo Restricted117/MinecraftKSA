@@ -1,0 +1,59 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<AssemblyName>MinecraftKSA</AssemblyName>
+		<RootNamespace>MinecraftKSA</RootNamespace>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<Nullable>enable</Nullable>
+		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+		<PlatformTarget>x64</PlatformTarget>
+		<NoWarn>$(NoWarn);PatchHelperExperimental</NoWarn>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<Compile Remove="Class1.cs" />
+	</ItemGroup>
+
+	<PropertyGroup Condition="'$(SolutionDir)' == '' Or '$(SolutionDir)' == '*Undefined*'">
+		<SolutionDir>$(MSBuildProjectDirectory)\..\</SolutionDir>
+	</PropertyGroup>
+
+	<PropertyGroup>
+		<KsaDir Condition="'$(KsaDir)' == ''">C:\Program Files\Kitten Space Agency\</KsaDir>
+	</PropertyGroup>
+
+	<PropertyGroup>
+		<McNativeDir>$(SolutionDir)minecraft\</McNativeDir>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<None Include="$(McNativeDir)**\*"
+			  Link="%(RecursiveDir)%(Filename)%(Extension)"
+			  CopyToOutputDirectory="PreserveNewest"
+			  Visible="false" />
+	</ItemGroup>
+
+	<Target Name="CheckMinecraftPayload" BeforeTargets="Build">
+		<Warning Condition="!Exists('$(McNativeDir)mcclassic.dll')"
+				 Text="mcclassic.dll not found in '$(McNativeDir)'. The C project output needs to be available here." />
+	</Target>
+
+	<ItemGroup>
+		<PackageReference Include="StarMap.API" Version="0.5.4" />
+		<PackageReference Include="Lib.Harmony" Version="2.4.3" ExcludeAssets="runtime" />
+	</ItemGroup>
+
+	<!-- Keep these wildcards. The AddTexture/StagingPool McTexture needs
+       Brutal.Vulkan, Brutal.Vulkan.Abstractions, Planet.Render.Core, etc. -->
+	<ItemGroup>
+		<Reference Include="$(KsaDir)KSA.dll"      Private="false" />
+		<Reference Include="$(KsaDir)Brutal.*.dll" Private="false" />
+		<Reference Include="$(KsaDir)Planet.*.dll" Private="false" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<None Include="mod.toml" Condition="Exists('mod.toml')" CopyToOutputDirectory="PreserveNewest" />
+	</ItemGroup>
+
+</Project>

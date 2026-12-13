@@ -1,0 +1,181 @@
+using System.Reflection;
+using HarmonyLib;
+using StarMap.API;
+using StarMap.API.Services;
+using KSA;
+
+namespace MinecraftKSA;
+
+[StarMapMod]
+public sealed class MinecraftKsaMod
+{
+    private const int GameWidth = 854;
+    private const int GameHeight = 480;
+    private const string HarmonyId = "MinecraftKSA.MenuHook";
+
+    /// Master logging switch. Toggled from the Minecraft menu.
+    public static bool LoggingEnabled = false;
+
+    private readonly IPatchService _patches;
+
+    private IDisposable? _cursorPatch, _cursorPosPatch, _mousePatch, _scrollPatch;
+    private Harmony? _harmony;
+    private McGameThread? _game;
+    private McWindow? _window;
+    private string _modDir = "";
+    private bool _contextCreated;
+
+    public MinecraftKsaMod(IPatchService patches) => _patches = patches;
+
+    internal bool SessionRunning => _game is not null && !_game.Quit;
+    internal bool WindowOpen => _window?.Open == true;
+
+    private static void Log(string m) { Console.WriteLine($"[MinecraftKSA] {m}"); McLog.Line(m); }
+
+    [StarMapImmediateLoad]
+    public void OnImmediateLoad(Mod definingMod)
+    {
+        _modDir = Path.GetDirectoryName(typeof(MinecraftKsaMod).Assembly.Location) ?? "";
+        McLog.Init();
+        McLog.Line($"mod dir: {_modDir}");
+
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            if (!LoggingEnabled) return;
+            McLog.Error("UnhandledException",
+                e.ExceptionObject as Exception ?? new Exception(e.ExceptionObject?.ToString() ?? "?"));
+        };
+
+        AppDomain.CurrentDomain.FirstChanceException += (_, e) =>
+        {
+            if (!LoggingEnabled) return;
+            var n = e.Exception.GetType().Name;
+            if (n is "VkResultError" or "SEHException" or "AccessViolationException"
+                  or "DllNotFoundException" or "EntryPointNotFoundException")
+                McLog.Line($"first-chance {e.Exception.GetType().FullName}: {e.Exception.Message}");
+        };
+    }
+
+    [StarMapAllModsLoaded]
+    public void OnAllModsLoaded()
+    {
+        McLog.Line($"GPU total VRAM: {Program.TotalVideoMemory}");
+        McMenu.Attach(this);
+
+        try
+        {
+            var hook = typeof(Program).GetMethod("DrawProgramMenusHook",
+                BindingFlags.Instance | BindingFlags.Public);
+            var postfix = typeof(McMenu).GetMethod(nameof(McMenu.Draw),
+                BindingFlags.Static | BindingFlags.Public);
+
+            if (hook is null || postfix is null)
+            {
+                McLog.Line("DrawProgramMenusHook or McMenu.Draw not found; menu not installed");
+            }
+            else
+            {
+                _harmony = new Harmony(HarmonyId);
+                _harmony.Patch(hook, postfix: new HarmonyMethod(postfix));
+                McLog.Line("menu hook installed");
+            }
+        }
+        catch (Exception ex) { McLog.Error("menu hook install", ex); }
+
+        const BindingFlags inst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+        bool Skip() => _window?.Captured != true;   // false => skip the original
+
+        void Patch(string name, ref IDisposable? slot)
+        {
+            var m = typeof(Program).GetMethod(name, inst);
+            if (m is null) { McLog.Line($"{name} not found; patch skipped"); return; }
+            slot = _patches.RegisterInstanceVoidPatch<Program>(
+                IPatchService.PatchType.Prefix, m, (args, i) => Skip());
+        }
+
+        Patch("OnFrameController", ref _cursorPatch);
+        Patch("OnCursorPos", ref _cursorPosPatch);
+        Patch("OnMouseButton", ref _mousePatch);
+        Patch("OnScroll", ref _scrollPatch);
+    }
+
+    internal void ToggleWindow()
+    {
+        try
+        {
+            EnsureStarted();
+            if (_window is not null) _window.Open = !_window.Open;
+        }
+        catch (Exception ex) { McLog.Error("ToggleWindow", ex); }
+    }
+
+    /// Drops the game thread + window but keeps the GL context alive, so
+    /// mc_init can run again without invalidating the C-side texture caches.
+    private void TeardownSession()
+    {
+        McDebug.Texture = false;
+        _window?.Dispose(); _window = null;
+        _game?.Dispose(); _game = null;
+    }
+
+    private void EnsureStarted()
+    {
+        if (_game is not null && _game.Quit)
+        {
+            Log("previous session quit — restarting");
+            TeardownSession();
+        }
+        if (_game is not null) return;
+
+        if (!_contextCreated)
+        {
+            Log($"mc_create_context({GameWidth},{GameHeight})");
+            if (McNative.mc_create_context(GameWidth, GameHeight) == 0)
+            { Log("mc_create_context FAILED"); return; }
+            _contextCreated = true;
+            Log("mc_create_context ok");
+        }
+
+        _game = new McGameThread(
+            Path.Combine(_modDir, "resources"),
+            Path.Combine(_modDir, "saves"),
+            GameWidth, GameHeight);
+        _window = new McWindow(_game);
+        Log("session started");
+    }
+
+    [StarMapAfterGui]
+    public void OnAfterGui(double dt)
+    {
+        try { _window?.Draw(dt); }
+        catch (Exception ex) { McLog.Error("OnAfterGui", ex); }
+    }
+
+    [StarMapUnload]
+    public void Unload()
+    {
+        Log("Unload begin");
+
+        McMenu.Detach();
+        try { _harmony?.UnpatchAll(HarmonyId); }
+        catch (Exception ex) { McLog.Error("unpatch menu", ex); }
+        _harmony = null;
+
+        _cursorPatch?.Dispose();
+        _cursorPosPatch?.Dispose();
+        _mousePatch?.Dispose();
+        _scrollPatch?.Dispose();
+
+        TeardownSession();
+
+        if (_contextCreated)
+        {
+            McNative.mc_destroy_context();
+            _contextCreated = false;
+        }
+
+        Log("Unload end");
+        McLog.Shutdown();
+    }
+}

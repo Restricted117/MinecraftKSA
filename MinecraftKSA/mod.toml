@@ -1,0 +1,4 @@
+﻿name = "MinecraftKSA"
+
+[StarMap]
+EntryAssembly = "MinecraftKSA"
