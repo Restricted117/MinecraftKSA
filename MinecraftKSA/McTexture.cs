@@ -7,9 +7,13 @@ using KSA;
 
 namespace MinecraftKSA;
 
+/// Which surface shows the game. Exactly one at a time.
+internal enum McDisplayMode { Window, World }
+
 internal static class McDebug
 {
-    public static bool Texture = false;   // off until Play is pressed
+    public static bool Texture = false;
+    public static McDisplayMode Display = McDisplayMode.Window;
 }
 
 internal interface IMcTexture : IDisposable
@@ -18,19 +22,15 @@ internal interface IMcTexture : IDisposable
     bool Ready { get; }
     ImTextureRef Ref { get; }
     string Diag { get; }
+    VkImageView View { get; }
+    int Width { get; }
+    int Height { get; }
     void Upload(byte[] rgba, int w, int h);
 }
 
-/// Owns a VkImage in KSA's device, uploads through KSA's StagingPool, and
-/// registers the view with ImGui via AddTexture. Bypasses ImTextureData and
-/// ImGuiBackendVulkanImpl.UpdateTexture entirely.
 internal sealed unsafe class McTexture : IMcTexture
 {
     private static readonly VkAllocator NoAllocator = null!;
-
-    // One staging size for every resolution. StagingPool keys its free-buffer
-    // stacks by ByteSize, so a per-resolution size would leave a dead bucket
-    // (and its host-visible memory) cached for each resolution ever applied.
     private const int StagingBytes = McGameThread.MaxWidth * McGameThread.MaxHeight * 4;
 
     private VkImage _image;
@@ -49,6 +49,9 @@ internal sealed unsafe class McTexture : IMcTexture
     public bool Ready => _registered;
     public ImTextureRef Ref => _ref;
     public string Diag => _registered ? $"{_w}x{_h} vk" : "no texture";
+    public VkImageView View => _view;
+    public int Width => _w;
+    public int Height => _h;
 
     private static void Log(string m)
     {
@@ -59,35 +62,26 @@ internal sealed unsafe class McTexture : IMcTexture
     public void Upload(byte[] rgba, int w, int h)
     {
         if (w < 1 || h < 1 || rgba.Length < w * h * 4) return;
-        if (w * h * 4 > StagingBytes) return;   // larger than the fixed staging buffer
+        if (w * h * 4 > StagingBytes) return;
 
         if (!_registered || w != _w || h != _h)
         {
-            // Rate limit, not a lifetime cap: many resolutions over a session
-            // are fine, several per second are not.
             long now = Environment.TickCount64;
             if (now - _lastRecreateMs < 250) return;
             _lastRecreateMs = now;
             _recreates++;
-
             Log($"Create #{_recreates} {w}x{h}");
-            ReleaseImage();          // keeps _pool alive across the resize
+            ReleaseImage();
             Create(w, h);
         }
 
-        // Create() builds the image but does NOT register it — registration
-        // happens after the first Copy below. Test the image, not _registered.
-        if (_image.IsNull() || _w != w || _h != h)
-        {
-            Log($"upload skipped: image={(_image.IsNull() ? "null" : "ok")} tex={_w}x{_h} src={w}x{h}");
-            return;
-        }
+        // Create() does NOT register — that happens after the first Copy.
+        if (_image.IsNull() || _w != w || _h != h) return;
 
         Copy(rgba, w, h);
 
         if (!_registered)
         {
-            // The image is now in ShaderReadOnlyOptimal, so the descriptor is safe.
             _ref = ImGuiBackend.Vulkan.AddTexture(
                 Program.PointClampedSampler, _view, VkImageLayout.ShaderReadOnlyOptimal);
             _registered = true;
@@ -100,10 +94,8 @@ internal sealed unsafe class McTexture : IMcTexture
         var props = Program.GetRenderer().Device.PhysicalDevice.GetMemoryProperties();
         var types = MemoryMarshal.CreateSpan(ref props.MemoryTypes[0], (int)props.MemoryTypeCount);
         for (int i = 0; i < types.Length; i++)
-        {
             if ((types[i].PropertyFlags & required) == required && (typeBits & (1u << i)) != 0)
                 return i;
-        }
         return -1;
     }
 
@@ -167,8 +159,6 @@ internal sealed unsafe class McTexture : IMcTexture
         _pool ??= renderer.Allocator.CreateStagingPool(renderer.Graphics, 1);
 
         int bytes = w * h * 4;
-
-        // Always request the same ByteSize, then copy only the used prefix.
         BufferEx staging = _pool.AddStagingBuffer(ByteSize.Of(StagingBytes));
         using (var mapped = staging.Map<BufferEx>())
             rgba.AsSpan(0, bytes).CopyTo(mapped.AsSpan<byte>());
@@ -214,8 +204,6 @@ internal sealed unsafe class McTexture : IMcTexture
             MemoryMarshal.CreateReadOnlySpan(ref bufBar, 1),
             MemoryMarshal.CreateReadOnlySpan(ref toDst, 1));
 
-        // BufferRowLength / BufferImageHeight left at 0 => tightly packed w*h,
-        // read from offset 0. The unused tail of the staging buffer is ignored.
         var region = new VkBufferImageCopy
         {
             ImageSubresource = new VkImageSubresourceLayers
@@ -250,8 +238,6 @@ internal sealed unsafe class McTexture : IMcTexture
         _uploads++;
     }
 
-    /// Tears down the GPU image but keeps the staging pool, so a resolution
-    /// change doesn't churn command pools, fences and host-visible buffers.
     private void ReleaseImage()
     {
         var device = Program.GetRenderer().Device;
@@ -271,7 +257,7 @@ internal sealed unsafe class McTexture : IMcTexture
     public void Dispose()
     {
         ReleaseImage();
-        _pool?.Dispose();   // Submit + Wait, then frees buffers, fences, command pool
+        _pool?.Dispose();
         _pool = null;
     }
 }

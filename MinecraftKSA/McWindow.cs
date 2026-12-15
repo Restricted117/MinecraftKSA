@@ -11,21 +11,17 @@ internal sealed class McWindow : IDisposable
     private readonly McGameThread _game;
     private IMcTexture? _tex;
 
-    private bool _engaged;          // user clicked into the view; sticky across pause
-    private bool _captured;         // engaged && game grabbed && focused
-    private bool _cursorOwned;      // we changed the GLFW cursor mode
+    private bool _engaged, _captured, _cursorOwned;
     private bool _lastGameGrab = true;
-    private bool _audioOn;
-    private bool _justEngaged;
+    private bool _audioOn, _justEngaged;
     private int _frame;
+    private int _pendingW, _pendingH, _viewW, _viewH;
 
-    private int _pendingW, _pendingH;
-    private int _viewW, _viewH;
-
-    // raw-count look
     private double2 _lastCursor;
     private bool _haveLastCursor;
     private double _lookSensitivity = 1.0;
+
+    internal static bool AnyCaptured;
 
     public bool Open;
     public bool Captured => _captured;
@@ -35,7 +31,6 @@ internal sealed class McWindow : IDisposable
         _game = game;
         _pendingW = _viewW = game.Width;
         _pendingH = _viewH = game.Height;
-
         try
         {
             var win = Program.GetWindow();
@@ -53,19 +48,20 @@ internal sealed class McWindow : IDisposable
         McLog.Line(m);
     }
 
+    private bool WorldMode => McDebug.Display == McDisplayMode.World;
+
     private bool CanCapture =>
-        Open && McDebug.Texture && _game.Ready && !_game.Quit && _tex is { Valid: true };
+        Open && !WorldMode && McDebug.Texture && _game.Ready && !_game.Quit
+        && _tex is { Valid: true };
 
     // --- raw input ---------------------------------------------------------
 
     private void OnCursorPos(GlfwWindow window, double2 pos)
     {
         if (!_captured) { _haveLastCursor = false; return; }
-
         if (_haveLastCursor)
         {
-            double dx = pos.X - _lastCursor.X;
-            double dy = pos.Y - _lastCursor.Y;
+            double dx = pos.X - _lastCursor.X, dy = pos.Y - _lastCursor.Y;
             if (dx != 0.0 || dy != 0.0)
                 _game.Enqueue(new McInput(McInput.Look, 0, 0,
                     dx * _lookSensitivity, dy * _lookSensitivity));
@@ -78,7 +74,6 @@ internal sealed class McWindow : IDisposable
                                GlfwButtonAction action, GlfwModifier mods)
     {
         if (!_captured) return;
-
         int b = button switch
         {
             GlfwMouseButton.Number1 => 0,
@@ -87,11 +82,8 @@ internal sealed class McWindow : IDisposable
             _ => -1,
         };
         if (b < 0) return;
-
-        int act = action == GlfwButtonAction.Press
-            ? McNative.GLFW_PRESS
-            : McNative.GLFW_RELEASE;
-        _game.Enqueue(new McInput(McInput.Button, b, act));
+        _game.Enqueue(new McInput(McInput.Button, b,
+            action == GlfwButtonAction.Press ? McNative.GLFW_PRESS : McNative.GLFW_RELEASE));
     }
 
     private void OnScroll(GlfwWindow window, double2 offset)
@@ -109,14 +101,15 @@ internal sealed class McWindow : IDisposable
 
     public void Draw(double dt)
     {
-        if (_game.Quit && Open)
+        if (_game.Quit)
         {
-            Log("game quit -> window closed, texture upload off");
+            if (Open || WorldMode) Log("game quit -> stopped");
             Open = false;
             McDebug.Texture = false;
+            // stay in the current display mode
         }
 
-        bool wantAudio = Open && McDebug.Texture && _game.Ready && !_game.Quit;
+        bool wantAudio = (Open || WorldMode) && McDebug.Texture && _game.Ready && !_game.Quit;
         if (wantAudio != _audioOn)
         {
             _audioOn = wantAudio;
@@ -124,12 +117,17 @@ internal sealed class McWindow : IDisposable
             Log(wantAudio ? "audio on" : "audio off");
         }
 
-        if (!Open)
+        // World mode: no ImGui window, but keep the texture alive.
+        if (WorldMode)
         {
-            McDebug.Texture = false;
-            StopPlayback();
+            Disengage();
+            PumpWorld();
             return;
         }
+
+        McWorldScreen.ClearTexture();
+
+        if (!Open) { McDebug.Texture = false; StopPlayback(); return; }
 
         var flags = ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
         if (_captured) flags |= ImGuiWindowFlags.NoMove;
@@ -167,31 +165,29 @@ internal sealed class McWindow : IDisposable
         bool gameGrab = _game.GameGrabbed;
         if (canCapture)
         {
-            if (gameGrab && !_lastGameGrab && focused) _engaged = true;
+            if (gameGrab && !_lastGameGrab && focused && !McWorldScreen.Captured) _engaged = true;
             if (_engaged && focused && ImGui.IsKeyPressed(ImGuiKey.Escape)) _engaged = false;
 
-            bool want = _engaged && focused && gameGrab;
+            bool want = _engaged && focused && gameGrab && !McWorldScreen.Captured;
             if (want != _captured)
             {
                 _captured = want;
+                AnyCaptured = want;
                 ApplyCursor(want);
                 Log(want ? "captured (raw look)" : "released");
             }
         }
         _lastGameGrab = gameGrab;
 
-        // --- resolution: sliders on one row --------------------------------
         int pw = _pendingW, ph = _pendingH;
         ImGui.SetNextItemWidth(150f);
         if (ImGui.SliderInt((ImString)"Width", ref pw,
                 McGameThread.MinWidth, McGameThread.MaxWidth)) _pendingW = pw;
-
         ImGui.SameLine();
         ImGui.SetNextItemWidth(150f);
         if (ImGui.SliderInt((ImString)"Height", ref ph,
                 McGameThread.MinHeight, McGameThread.MaxHeight)) _pendingH = ph;
 
-        // --- actions on their own row --------------------------------------
         bool dirty = _pendingW != _game.Width || _pendingH != _game.Height;
         if (!dirty) ImGui.BeginDisabled();
         if (ImGui.Button((ImString)"Apply Resolution") && dirty)
@@ -205,11 +201,9 @@ internal sealed class McWindow : IDisposable
             _pendingH = McGameThread.DefaultHeight;
             _game.RequestResize(_pendingW, _pendingH);
         }
-
         ImGui.SameLine();
         ImGui.Text((ImString)$"active {_game.Width}x{_game.Height}");
 
-        // --- fps / look / status -------------------------------------------
         int fps = _game.TargetFps;
         ImGui.SetNextItemWidth(150f);
         if (ImGui.SliderInt((ImString)"FPS Limit", ref fps,
@@ -229,18 +223,15 @@ internal sealed class McWindow : IDisposable
                             : !gameGrab ? "paused"
                             : "click view to capture"));
 
-        // --- fixed-resolution letterboxed view -----------------------------
         var frame = _game.TakeLatest();
         if (frame is not null) { _viewW = frame.W; _viewH = frame.H; }
 
-        int gw = Math.Max(1, _viewW);
-        int gh = Math.Max(1, _viewH);
+        int gw = Math.Max(1, _viewW), gh = Math.Max(1, _viewH);
         var avail = ImGui.GetContentRegionAvail();
-        float reserve = ImGui.GetTextLineHeightWithSpacing();   // GL error line only
+        float reserve = ImGui.GetTextLineHeightWithSpacing();
         float scale = MathF.Min(avail.X / gw, MathF.Max(1f, avail.Y - reserve) / gh);
         if (scale <= 0f || float.IsNaN(scale) || float.IsInfinity(scale)) scale = 1f;
         var drawSize = new float2(gw * scale, gh * scale);
-
         var rectMin = ImGui.GetCursorScreenPos();
 
         if (McDebug.Texture)
@@ -253,11 +244,8 @@ internal sealed class McWindow : IDisposable
 
         if (canCapture && _tex is not null && _tex.Valid)
         {
-            // GL origin is bottom-left -> flip V.
             ImGui.Image(_tex.Ref, drawSize, new float2(0, 1), new float2(1, 0));
-            var min = ImGui.GetItemRectMin();
-            var max = ImGui.GetItemRectMax();
-            RouteGuiAndKeys(gw, gh, min, max, focused, gameGrab);
+            RouteGuiAndKeys(gw, gh, ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), focused, gameGrab);
         }
         else
         {
@@ -282,9 +270,6 @@ internal sealed class McWindow : IDisposable
                     rectMin.Y + (drawSize.Y - ts.Y) * 0.5f));
                 ImGui.Text(label);
             }
-
-            // Reserve the view rect AFTER the widget so the layout cursor ends
-            // at rectMax and anything below lands under the view.
             ImGui.SetCursorScreenPos(rectMin);
             ImGui.Dummy(drawSize);
         }
@@ -293,16 +278,31 @@ internal sealed class McWindow : IDisposable
         if (err != 0) ImGui.Text((ImString)$"GL {err} @ {McNative.GlErrorWhere}");
 
         ImGui.End();
-
-        if (!Open)
-        {
-            McDebug.Texture = false;
-            StopPlayback();
-        }
+        if (!Open) { McDebug.Texture = false; StopPlayback(); }
     }
 
-    /// Menu-mode cursor/clicks and keyboard. While captured, look/buttons/wheel
-    /// come from the GLFW handlers above as raw device counts.
+    /// World mode: drain frames and keep the GPU texture alive with no window.
+    private void PumpWorld()
+    {
+        if (!_game.Ready) { McWorldScreen.ClearTexture(); return; }
+
+        var frame = _game.TakeLatest();
+        if (frame is not null) { _viewW = frame.W; _viewH = frame.H; }
+
+        if (!McDebug.Texture)
+        {
+            if (_tex is not null) { _tex.Dispose(); _tex = null; }
+            McWorldScreen.ClearTexture();
+            return;
+        }
+
+        _tex ??= new McTexture();
+        if (frame is not null) _tex.Upload(frame.Pixels, frame.W, frame.H);
+
+        if (_tex.Valid) McWorldScreen.Publish(_tex.View, _tex.Width, _tex.Height);
+        else McWorldScreen.ClearTexture();
+    }
+
     private void RouteGuiAndKeys(int gw, int gh, float2 min, float2 max,
                                  bool focused, bool gameGrab)
     {
@@ -313,22 +313,19 @@ internal sealed class McWindow : IDisposable
 
         if (!_captured)
         {
-            // Absolute cursor for the in-game GUI. Positional, so it must be
-            // mapped through the displayed rect.
             _game.Enqueue(new McInput(McInput.Cursor, 0, 0,
                 (io.MousePos.X - min.X) * gw / rw,
                 (io.MousePos.Y - min.Y) * gh / rh));
 
             if (hovered)
             {
-                if (ImGui.IsMouseClicked(ImGuiMouseButton.Left) && gameGrab && !_engaged)
+                if (ImGui.IsMouseClicked(ImGuiMouseButton.Left) && gameGrab && !_engaged
+                    && !McWorldScreen.Captured)
                 {
                     _engaged = true;
                     _justEngaged = true;
                     Log("click view -> engage");
                 }
-
-                // Don't let the engaging click also punch.
                 if (!_justEngaged)
                 {
                     for (int b = 0; b < 3; b++)
@@ -339,7 +336,6 @@ internal sealed class McWindow : IDisposable
                         if (ImGui.IsMouseReleased(mb))
                             _game.Enqueue(new McInput(McInput.Button, b, McNative.GLFW_RELEASE));
                     }
-
                     if (Math.Abs(io.MouseWheel) > 0.01)
                         _game.Enqueue(new McInput(McInput.Scroll, 0, 0, io.MouseWheel));
                 }
@@ -360,44 +356,32 @@ internal sealed class McWindow : IDisposable
         if (_captured || hovered) ImGui.SetNextFrameWantCaptureMouse(true);
     }
 
-    // --- cursor ownership ----------------------------------------------------
-
     private void ApplyCursor(bool locked)
     {
         if (_cursorOwned == locked) return;
         _cursorOwned = locked;
-
         try
         {
             var win = Program.GetWindow();
             var io = ImGui.GetIO();
-
             if (locked)
             {
                 win.SetInputMode(GlfwInputMode.Cursor, (int)GlfwCursorMode.Disabled);
                 if (Glfw.RawMotionSupported())
                     win.SetInputMode(GlfwInputMode.RawMouseMotion, 1);
-
-                // Same convention KSA uses for its fly camera: ImGui ignores the
-                // mouse so Cursor.SetDesktopPosition can't fight the virtual cursor.
                 io.ConfigFlags |= ImGuiConfigFlags.NoMouse;
-                _haveLastCursor = false;
             }
             else
             {
                 win.SetInputMode(GlfwInputMode.RawMouseMotion, 0);
-
                 GlfwCursorMode mode;
                 try { mode = Program.GetController().GetCursorMode(); }
                 catch { mode = GlfwCursorMode.Normal; }
-
                 win.SetInputMode(GlfwInputMode.Cursor, (int)mode);
-
                 if (mode != GlfwCursorMode.Normal) io.ConfigFlags |= ImGuiConfigFlags.NoMouse;
                 else io.ConfigFlags &= ~ImGuiConfigFlags.NoMouse;
-
-                _haveLastCursor = false;
             }
+            _haveLastCursor = false;
         }
         catch (Exception ex) { McLog.Error("ApplyCursor", ex); }
     }
@@ -406,6 +390,7 @@ internal sealed class McWindow : IDisposable
     {
         _engaged = false;
         _captured = false;
+        AnyCaptured = false;
         _justEngaged = false;
         _haveLastCursor = false;
         ApplyCursor(false);
@@ -414,6 +399,7 @@ internal sealed class McWindow : IDisposable
     private void StopPlayback()
     {
         Disengage();
+        McWorldScreen.ClearTexture();
         if (_tex is not null) { _tex.Dispose(); _tex = null; }
     }
 
@@ -426,7 +412,6 @@ internal sealed class McWindow : IDisposable
             _audioOn = false;
             _game.Enqueue(new McInput(McInput.Audio, 0, 0));
         }
-
         try
         {
             var win = Program.GetWindow();
@@ -436,7 +421,6 @@ internal sealed class McWindow : IDisposable
             win.OnFocus -= OnWindowFocus;
         }
         catch { }
-
         StopPlayback();
     }
 }

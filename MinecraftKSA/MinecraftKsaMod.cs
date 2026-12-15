@@ -13,7 +13,6 @@ public sealed class MinecraftKsaMod
     private const int GameHeight = 480;
     private const string HarmonyId = "MinecraftKSA.MenuHook";
 
-    /// Master logging switch. Toggled from the Minecraft menu.
     public static bool LoggingEnabled = false;
 
     private readonly IPatchService _patches;
@@ -70,9 +69,7 @@ public sealed class MinecraftKsaMod
                 BindingFlags.Static | BindingFlags.Public);
 
             if (hook is null || postfix is null)
-            {
                 McLog.Line("DrawProgramMenusHook or McMenu.Draw not found; menu not installed");
-            }
             else
             {
                 _harmony = new Harmony(HarmonyId);
@@ -84,7 +81,8 @@ public sealed class MinecraftKsaMod
 
         const BindingFlags inst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
-        bool Skip() => _window?.Captured != true;   // false => skip the original
+        // false => skip the original. Either surface owning the mouse counts.
+        bool Skip() => !(_window?.Captured == true || McWorldScreen.Captured);
 
         void Patch(string name, ref IDisposable? slot)
         {
@@ -98,23 +96,52 @@ public sealed class MinecraftKsaMod
         Patch("OnCursorPos", ref _cursorPosPatch);
         Patch("OnMouseButton", ref _mousePatch);
         Patch("OnScroll", ref _scrollPatch);
+
+        McWorldScreen.RequestPlay = PlayMinecraft;
+        McWorldScreen.Install();
     }
 
-    internal void ToggleWindow()
+    /// The green plate's Play button lands here.
+    private void PlayMinecraft()
     {
         try
         {
             EnsureStarted();
-            if (_window is not null) _window.Open = !_window.Open;
+            McDebug.Texture = true;
+            Log("Play Minecraft");
         }
-        catch (Exception ex) { McLog.Error("ToggleWindow", ex); }
+        catch (Exception ex) { McLog.Error("PlayMinecraft", ex); }
     }
 
-    /// Drops the game thread + window but keeps the GL context alive, so
-    /// mc_init can run again without invalidating the C-side texture caches.
+    /// Exclusive display switch. World mode starts stopped so the green plate
+    /// with the Play button is what you see first.
+    internal void SetDisplay(McDisplayMode mode)
+    {
+        try
+        {
+            EnsureStarted();
+            McDebug.Display = mode;
+            if (mode == McDisplayMode.World)
+            {
+                McDebug.Texture = false;
+                if (_window is not null) _window.Open = false;
+            }
+            else if (_window is not null)
+            {
+                _window.Open = true;
+            }
+            Log($"display -> {mode}");
+        }
+        catch (Exception ex) { McLog.Error("SetDisplay", ex); }
+    }
+
+    internal void ToggleWindow() => SetDisplay(McDisplayMode.Window);
+
     private void TeardownSession()
     {
         McDebug.Texture = false;
+        McWorldScreen.Game = null;
+        McWorldScreen.ClearTexture();
         _window?.Dispose(); _window = null;
         _game?.Dispose(); _game = null;
     }
@@ -142,6 +169,7 @@ public sealed class MinecraftKsaMod
             Path.Combine(_modDir, "saves"),
             GameWidth, GameHeight);
         _window = new McWindow(_game);
+        McWorldScreen.Game = _game;
         Log("session started");
     }
 
@@ -150,6 +178,9 @@ public sealed class MinecraftKsaMod
     {
         try { _window?.Draw(dt); }
         catch (Exception ex) { McLog.Error("OnAfterGui", ex); }
+
+        try { McWorldScreen.OnFrame(); }
+        catch (Exception ex) { McLog.Error("WorldScreen", ex); }
     }
 
     [StarMapUnload]
@@ -166,6 +197,9 @@ public sealed class MinecraftKsaMod
         _cursorPosPatch?.Dispose();
         _mousePatch?.Dispose();
         _scrollPatch?.Dispose();
+
+        // Before TeardownSession: its descriptors reference the texture view.
+        McWorldScreen.Uninstall();
 
         TeardownSession();
 

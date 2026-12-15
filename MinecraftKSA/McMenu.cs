@@ -3,9 +3,6 @@ using Brutal.Strings;
 
 namespace MinecraftKSA;
 
-/// The mod's menu, drawn inside KSA's own menu bar from a Harmony postfix on
-/// Program.DrawProgramMenusHook(). Runs on the main thread inside a live ImGui
-/// frame — the correct place for mc_create_context / mc_destroy_context.
 internal static class McMenu
 {
     private static MinecraftKsaMod? _owner;
@@ -14,7 +11,6 @@ internal static class McMenu
     public static void Attach(MinecraftKsaMod owner) => _owner = owner;
     public static void Detach() => _owner = null;
 
-    /// Harmony postfix target. Must be public static void, no args.
     public static void Draw()
     {
         var mod = _owner;
@@ -28,8 +24,18 @@ internal static class McMenu
 
         if (!ImGui.BeginMenu((ImString)"Minecraft")) return;
 
-        if (ImGui.MenuItem((ImString)(mod.WindowOpen ? "Hide window" : "Show window")))
-            mod.ToggleWindow();
+        // Exclusive display switch.
+        if (ImGui.MenuItem((ImString)"ImGui window", default,
+                McDebug.Display == McDisplayMode.Window))
+            mod.SetDisplay(McDisplayMode.Window);
+
+        if (ImGui.MenuItem((ImString)"In-world screen", default,
+                McDebug.Display == McDisplayMode.World))
+            mod.SetDisplay(McDisplayMode.World);
+
+        if (ImGui.MenuItem((ImString)"World screen settings", default,
+                McWorldScreen.SettingsOpen))
+            McWorldScreen.SettingsOpen = !McWorldScreen.SettingsOpen;
 
         ImGui.Separator();
 
@@ -52,10 +58,8 @@ internal static class McMenu
 
         if (ImGui.MenuItem((ImString)"Dump texture API"))
             Safe(McTextureProbe.Dump, "texture probe");
-
         if (ImGui.MenuItem((ImString)"Dump platform textures"))
             Safe(McTextureProbe.DumpTextures, "platform texture probe");
-
         if (ImGui.MenuItem((ImString)"Open log folder"))
             McLog.OpenFolder();
 
