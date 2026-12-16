@@ -13,6 +13,7 @@ public sealed class MinecraftKsaMod
     private const int GameHeight = 480;
     private const string HarmonyId = "MinecraftKSA.MenuHook";
 
+    /// Master logging switch. Toggled from the Minecraft menu.
     public static bool LoggingEnabled = false;
 
     private readonly IPatchService _patches;
@@ -69,7 +70,9 @@ public sealed class MinecraftKsaMod
                 BindingFlags.Static | BindingFlags.Public);
 
             if (hook is null || postfix is null)
+            {
                 McLog.Line("DrawProgramMenusHook or McMenu.Draw not found; menu not installed");
+            }
             else
             {
                 _harmony = new Harmony(HarmonyId);
@@ -97,11 +100,15 @@ public sealed class MinecraftKsaMod
         Patch("OnMouseButton", ref _mousePatch);
         Patch("OnScroll", ref _scrollPatch);
 
+        // World panels: their own Harmony instance, a render postfix on
+        // SuperMeshRenderSystem.RenderTranslucencyPass and a light postfix on
+        // Vehicle.OnPreRender.
         McWorldScreen.RequestPlay = PlayMinecraft;
         McWorldScreen.Install();
     }
 
-    /// The green plate's Play button lands here.
+    /// A world plate's Play button lands here. Starts a fresh session if the
+    /// previous one quit, then turns the live texture on.
     private void PlayMinecraft()
     {
         try
@@ -113,8 +120,8 @@ public sealed class MinecraftKsaMod
         catch (Exception ex) { McLog.Error("PlayMinecraft", ex); }
     }
 
-    /// Exclusive display switch. World mode starts stopped so the green plate
-    /// with the Play button is what you see first.
+    /// Exclusive display switch. World mode starts stopped so the green plates
+    /// with their Play buttons are what you see first.
     internal void SetDisplay(McDisplayMode mode)
     {
         try
@@ -137,6 +144,8 @@ public sealed class MinecraftKsaMod
 
     internal void ToggleWindow() => SetDisplay(McDisplayMode.Window);
 
+    /// Drops the game thread + window but keeps the GL context alive, so
+    /// mc_init can run again without invalidating the C-side texture caches.
     private void TeardownSession()
     {
         McDebug.Texture = false;
@@ -179,6 +188,7 @@ public sealed class MinecraftKsaMod
         try { _window?.Draw(dt); }
         catch (Exception ex) { McLog.Error("OnAfterGui", ex); }
 
+        // Nearest-hit interaction, lighting sample tick, and the settings window.
         try { McWorldScreen.OnFrame(); }
         catch (Exception ex) { McLog.Error("WorldScreen", ex); }
     }
@@ -198,7 +208,8 @@ public sealed class MinecraftKsaMod
         _mousePatch?.Dispose();
         _scrollPatch?.Dispose();
 
-        // Before TeardownSession: its descriptors reference the texture view.
+        // Before TeardownSession: the world renderer's descriptor sets still
+        // reference the texture view, so retire it first (it waits idle).
         McWorldScreen.Uninstall();
 
         TeardownSession();

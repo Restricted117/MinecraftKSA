@@ -1,4 +1,5 @@
 ﻿name = "MinecraftKSA"
+assets = [ "McMonitorAssets.xml" ]
 
 [StarMap]
 EntryAssembly = "MinecraftKSA"
