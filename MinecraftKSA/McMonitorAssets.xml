@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Assets>
+	<EditorTagDef Id="Minecraft" />
+
+	<Part Id="McMonitor" DisplayName="Minecraft Monitor">
+		<EditorTags>
+			<EditorTag Ref="Minecraft" />
+		</EditorTags>
+
+		<!-- STUB housing: Core's structural half-cylinder, which already carries
+         its own PartModelDynamic + MeshView. Oversized for a monitor; replace
+         with your own GLB-backed SubPart once authored. -->
+		<SubParts>
+			<SubPart Key="Housing" Ref="CoreFuelTankA_Subpart_StructureMP1WHalfHA" />
+		</SubParts>
+
+		<Connectors>
+			<Connector Key="SurfaceMount">
+				<Transform>
+					<Position Z="-0.02" />
+					<Rotation Y="1.5708" />
+				</Transform>
+				<Flags>ToSurface</Flags>
+			</Connector>
+		</Connectors>
+
+		<Components>
+			<Collider Key="Collider1">
+				<Colliders>
+					<Box Key="BoxCollider1">
+						<LocationAsmb X="0" Y="0" Z="0" />
+						<Collider2Asmb X="0" Y="0" Z="0" />
+						<LengthX M="0.64" />
+						<LengthY M="0.36" />
+						<LengthZ M="0.04" />
+					</Box>
+				</Colliders>
+			</Collider>
+		</Components>
+
+		<!-- Sibling of Components, NOT inside it. No Key: masses aren't keyed
+         templates and aren't checked by ThrowOnDuplicateModuleIdentities. -->
+		<InertMasses>
+			<SolidCuboidMass>
+				<LengthX M="0.64" />
+				<LengthY M="0.36" />
+				<LengthZ M="0.04" />
+				<Material Ref="Aluminum.2014" Phase="Solid" />
+			</SolidCuboidMass>
+		</InertMasses>
+	</Part>
+</Assets>
