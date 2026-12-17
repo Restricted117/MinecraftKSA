@@ -19,7 +19,6 @@ internal sealed class McWindow : IDisposable
     private bool _justEngaged;
     private int _frame;
 
-    private int _pendingW, _pendingH;
     private int _viewW, _viewH;
 
     // raw-count look
@@ -36,8 +35,8 @@ internal sealed class McWindow : IDisposable
     public McWindow(McGameThread game)
     {
         _game = game;
-        _pendingW = _viewW = game.Width;
-        _pendingH = _viewH = game.Height;
+        _viewW = game.Width;
+        _viewH = game.Height;
 
         try
         {
@@ -115,6 +114,8 @@ internal sealed class McWindow : IDisposable
 
     public void Draw(double dt)
     {
+        if (McDebug.ShuttingDown) return;
+
         if (_game.Quit)
         {
             if (Open || WorldMode) Log("game quit -> stopped");
@@ -123,7 +124,13 @@ internal sealed class McWindow : IDisposable
             // Stay in the current display mode; in World the green plate returns.
         }
 
-        bool wantAudio = (Open || WorldMode) && McDebug.Texture && _game.Ready && !_game.Quit;
+        // Audio only while actually playing through a surface: a screen must
+        // own the mouse AND Minecraft must be grabbed (not sitting in a menu).
+        // Distance is not a factor.
+        bool surfaceCaptured = _captured || McWorldScreen.Captured;
+        bool wantAudio = McDebug.Texture && _game.Ready && !_game.Quit
+                      && surfaceCaptured && _game.GameGrabbed;
+
         if (wantAudio != _audioOn)
         {
             _audioOn = wantAudio;
@@ -202,35 +209,6 @@ internal sealed class McWindow : IDisposable
         }
         _lastGameGrab = gameGrab;
 
-        // --- resolution: sliders on one row --------------------------------
-        int pw = _pendingW, ph = _pendingH;
-        ImGui.SetNextItemWidth(150f);
-        if (ImGui.SliderInt((ImString)"Width", ref pw,
-                McGameThread.MinWidth, McGameThread.MaxWidth)) _pendingW = pw;
-
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(150f);
-        if (ImGui.SliderInt((ImString)"Height", ref ph,
-                McGameThread.MinHeight, McGameThread.MaxHeight)) _pendingH = ph;
-
-        // --- actions on their own row --------------------------------------
-        bool dirty = _pendingW != _game.Width || _pendingH != _game.Height;
-        if (!dirty) ImGui.BeginDisabled();
-        if (ImGui.Button((ImString)"Apply Resolution") && dirty)
-            _game.RequestResize(_pendingW, _pendingH);
-        if (!dirty) ImGui.EndDisabled();
-
-        ImGui.SameLine();
-        if (ImGui.Button((ImString)"Default Resolution"))
-        {
-            _pendingW = McGameThread.DefaultWidth;
-            _pendingH = McGameThread.DefaultHeight;
-            _game.RequestResize(_pendingW, _pendingH);
-        }
-
-        ImGui.SameLine();
-        ImGui.Text((ImString)$"active {_game.Width}x{_game.Height}");
-
         // --- fps / look / status -------------------------------------------
         int fps = _game.TargetFps;
         ImGui.SetNextItemWidth(150f);
@@ -252,6 +230,8 @@ internal sealed class McWindow : IDisposable
                             : "click view to capture"));
 
         // --- fixed-resolution letterboxed view -----------------------------
+        // Resolution itself is set from the Screen Spawner window; this view
+        // just displays whatever the game thread is currently rendering.
         var frame = _game.TakeLatest();
         if (frame is not null) { _viewW = frame.W; _viewH = frame.H; }
 
@@ -413,6 +393,9 @@ internal sealed class McWindow : IDisposable
         if (_cursorOwned == locked) return;
         _cursorOwned = locked;
 
+        // GLFW may already be terminated. Track the flag, touch nothing.
+        if (McDebug.ShuttingDown) return;
+
         try
         {
             var win = Program.GetWindow();
@@ -462,7 +445,11 @@ internal sealed class McWindow : IDisposable
     {
         Disengage();
         McWorldScreen.ClearTexture();   // before the view it points at goes away
-        if (_tex is not null) { _tex.Dispose(); _tex = null; }
+        if (_tex is not null)
+        {
+            if (!McDebug.ShuttingDown) _tex.Dispose();
+            _tex = null;
+        }
     }
 
     public void DisposeTexture() => StopPlayback();
@@ -475,15 +462,19 @@ internal sealed class McWindow : IDisposable
             _game.Enqueue(new McInput(McInput.Audio, 0, 0));
         }
 
-        try
+        // The window may already be destroyed; unsubscribing would call GLFW.
+        if (!McDebug.ShuttingDown)
         {
-            var win = Program.GetWindow();
-            win.OnCursorPos -= OnCursorPos;
-            win.OnMouseButton -= OnMouseButton;
-            win.OnScroll -= OnScroll;
-            win.OnFocus -= OnWindowFocus;
+            try
+            {
+                var win = Program.GetWindow();
+                win.OnCursorPos -= OnCursorPos;
+                win.OnMouseButton -= OnMouseButton;
+                win.OnScroll -= OnScroll;
+                win.OnFocus -= OnWindowFocus;
+            }
+            catch { }
         }
-        catch { }
 
         StopPlayback();
     }

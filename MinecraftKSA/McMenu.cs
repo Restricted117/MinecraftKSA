@@ -1,16 +1,25 @@
 using Brutal.ImGuiApi;
+using Brutal.Numerics;
 using Brutal.Strings;
 using KSA;
 
 namespace MinecraftKSA;
 
-/// The mod's menu, drawn inside KSA's own menu bar from a Harmony postfix on
-/// Program.DrawProgramMenusHook(). Runs on the main thread inside a live ImGui
-/// frame — the correct place for mc_create_context / mc_destroy_context.
+/// The mod's menu bar entry plus its debug window.
+///
+/// Draw() is a Harmony postfix on Program.DrawProgramMenusHook(). DrawDebugWindow()
+/// is called from the mod's OnAfterGui — it cannot be folded into Draw(), because
+/// ImGui does not allow opening a window inside a menu bar.
+///
+/// Display mode lives in the Screen Spawner window, and texture upload is driven
+/// by Play / capture state, so neither appears here.
 internal static class McMenu
 {
     private static MinecraftKsaMod? _owner;
     private static bool _loggedFirstDraw;
+
+    /// Debug window visibility. Toggled from the menu, drawn from OnAfterGui.
+    public static bool DebugOpen;
 
     public static void Attach(MinecraftKsaMod owner) => _owner = owner;
     public static void Detach() => _owner = null;
@@ -29,51 +38,70 @@ internal static class McMenu
 
         if (!ImGui.BeginMenu((ImString)"Minecraft")) return;
 
-        // Exactly one display at a time.
-        if (ImGui.MenuItem((ImString)"ImGui window", default,
-                McDebug.Display == McDisplayMode.Window))
-            mod.SetDisplay(McDisplayMode.Window);
-
-        if (ImGui.MenuItem((ImString)"In-world screens", default,
-                McDebug.Display == McDisplayMode.World))
-            mod.SetDisplay(McDisplayMode.World);
-
-        if (ImGui.MenuItem((ImString)"World screen settings", default,
-                McWorldScreen.SettingsOpen))
+        if (ImGui.MenuItem((ImString)"Screen Spawner", default, McWorldScreen.SettingsOpen))
             McWorldScreen.SettingsOpen = !McWorldScreen.SettingsOpen;
 
-        ImGui.Separator();
+        if (ImGui.MenuItem((ImString)"Debug window", default, DebugOpen))
+            DebugOpen = !DebugOpen;
 
-        bool tex = McDebug.Texture;
-        if (ImGui.MenuItem((ImString)"Texture upload", default, ref tex, mod.SessionRunning))
+        ImGui.EndMenu();
+    }
+
+    // ================= debug window =================
+
+    public static void DrawDebugWindow()
+    {
+        if (!DebugOpen) return;
+
+        ImGui.SetNextWindowSize(new float2(460, 560), ImGuiCond.FirstUseEver);
+        if (!ImGui.Begin((ImString)"Minecraft Debug", ref DebugOpen, ImGuiWindowFlags.None))
+        { ImGui.End(); return; }
+
+        ImGui.SeparatorText((ImString)"Display");
+        ImGui.Text((ImString)$"mode: {McWorldScreen.ModeText}");
+        ImGui.Text((ImString)$"texture upload: {McDebug.Texture}");
+        ImGui.Text((ImString)$"shutting down: {McDebug.ShuttingDown}");
+
+        ImGui.SeparatorText((ImString)"Session");
+        if (McWorldScreen.Game is { } g)
         {
-            McDebug.Texture = tex;
-            McLog.Line($"McDebug.Texture = {tex}");
+            ImGui.Text((ImString)$"ready={g.Ready} quit={g.Quit} grabbed={g.GameGrabbed}");
+            ImGui.Text((ImString)$"res={g.Width}x{g.Height} fpsLimit={g.TargetFps}");
+            int err = g.LastGlError;
+            if (err != 0) ImGui.Text((ImString)$"GL {err} @ {McNative.GlErrorWhere}");
         }
+        else ImGui.Text((ImString)"no session");
 
+        ImGui.Text((ImString)$"texture: {McTexture.LastInfo}");
+
+        ImGui.SeparatorText((ImString)"World screens");
+        ImGui.Text((ImString)$"instances: {McWorldScreen.Instances.Count}");
+        ImGui.Text((ImString)$"captured: {McWorldScreen.Captured}");
+        ImGui.Text((ImString)McWorldScreen.Status);
+        ImGui.TextWrapped((ImString)McWorldScreen.RayDebug);
+        ImGui.TextWrapped((ImString)McWorldScreen.LightDebug);
+
+        ImGui.SeparatorText((ImString)"Logging");
         bool log = MinecraftKsaMod.LoggingEnabled;
-        if (ImGui.MenuItem((ImString)"Logging", default, ref log))
+        if (ImGui.Checkbox((ImString)"Verbose logging", ref log))
         {
             MinecraftKsaMod.LoggingEnabled = log;
             Console.WriteLine($"[MinecraftKSA] logging = {log}");
             if (log) McLog.Line("logging enabled");
         }
+        ImGui.TextWrapped((ImString)"Fatal exceptions are logged regardless of this.");
 
-        ImGui.Separator();
+        if (ImGui.Button((ImString)"Open log folder")) McLog.OpenFolder();
 
-        if (ImGui.MenuItem((ImString)"Dump monitor part"))
+        ImGui.SeparatorText((ImString)"Probes");
+        if (ImGui.Button((ImString)"Dump monitor part"))
             Safe(DumpMonitorPart, "monitor part probe");
-
-        if (ImGui.MenuItem((ImString)"Dump texture API"))
+        if (ImGui.Button((ImString)"Dump texture API"))
             Safe(McTextureProbe.Dump, "texture probe");
-
-        if (ImGui.MenuItem((ImString)"Dump platform textures"))
+        if (ImGui.Button((ImString)"Dump platform textures"))
             Safe(McTextureProbe.DumpTextures, "platform texture probe");
 
-        if (ImGui.MenuItem((ImString)"Open log folder"))
-            McLog.OpenFolder();
-
-        ImGui.EndMenu();
+        ImGui.End();
     }
 
     /// Names which link in the asset chain broke. A part can be defined
@@ -81,8 +109,9 @@ internal static class McMenu
     /// which sets IsHidden, which removes it from the palette with no error.
     private static void DumpMonitorPart()
     {
-        // AllEditorTagDefinitions isn't exposed to mods. Get<T> throws on an
-        // unknown id, which is the same signal we wanted from the enumeration.
+        // ModLibrary.AllEditorTagDefinitions isn't exposed to mods. Get<T>
+        // throws on an unknown id, which is the same signal we wanted from
+        // enumerating the registry.
         try
         {
             var tagDef = ModLibrary.Get<EditorTagDefinition>("Minecraft");
@@ -105,13 +134,8 @@ internal static class McMenu
             return;
         }
 
-        if (p is null)
-        {
-            McLog.Line("McMonitor: resolved to null");
-            return;
-        }
+        if (p is null) { McLog.Line("McMonitor: resolved to null"); return; }
 
-        // IsHidden already folds in LoadFailed, and is the actual palette gate.
         McLog.Line($"McMonitor: IsSubPart={p.IsSubPart} IsHidden={p.IsHidden}");
         McLog.Line($"  Tags={p.EditorTags.Count} Connectors={p.Connectors.Count} " +
                    $"SubParts={p.SubPartInstances.Count} Components={p.Components.Count} " +

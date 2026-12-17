@@ -14,6 +14,11 @@ internal static class McDebug
 {
     public static bool Texture = false;   // off until Play is pressed
     public static McDisplayMode Display = McDisplayMode.World;
+
+    /// Set at the very start of mod unload. By then GLFW may be terminated and
+    /// the renderer disposing — touching either is a native crash, not a
+    /// catchable exception. Everything teardown-related checks this.
+    public static bool ShuttingDown = false;
 }
 
 internal interface IMcTexture : IDisposable
@@ -72,6 +77,7 @@ internal sealed unsafe class McTexture : IMcTexture
 
     public void Upload(byte[] rgba, int w, int h)
     {
+        if (McDebug.ShuttingDown) return;
         if (w < 1 || h < 1 || rgba.Length < w * h * 4) return;
         if (w * h * 4 > StagingBytes) return;   // larger than the fixed staging buffer
 
@@ -270,6 +276,15 @@ internal sealed unsafe class McTexture : IMcTexture
     /// change doesn't churn command pools, fences and host-visible buffers.
     private void ReleaseImage()
     {
+        if (McDebug.ShuttingDown)
+        {
+            _registered = false;
+            _ref = default;
+            _view = default; _image = default; _memory = default;
+            _w = _h = 0; _uploads = 0;
+            return;
+        }
+
         var device = Program.GetRenderer().Device;
         if (_registered)
         {
@@ -287,7 +302,7 @@ internal sealed unsafe class McTexture : IMcTexture
     public void Dispose()
     {
         ReleaseImage();
-        _pool?.Dispose();   // Submit + Wait, then frees buffers, fences, command pool
+        if (!McDebug.ShuttingDown) _pool?.Dispose();
         _pool = null;
     }
 }

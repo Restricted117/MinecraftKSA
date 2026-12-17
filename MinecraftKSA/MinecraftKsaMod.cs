@@ -13,7 +13,8 @@ public sealed class MinecraftKsaMod
     private const int GameHeight = 480;
     private const string HarmonyId = "MinecraftKSA.MenuHook";
 
-    /// Master logging switch. Toggled from the Minecraft menu.
+    /// Verbose logging switch. Toggled from the debug window.
+    /// Fatal exceptions are logged regardless of this.
     public static bool LoggingEnabled = false;
 
     private readonly IPatchService _patches;
@@ -39,19 +40,21 @@ public sealed class MinecraftKsaMod
         McLog.Init();
         McLog.Line($"mod dir: {_modDir}");
 
+        // NOT gated on LoggingEnabled. A crash with logging off previously
+        // produced no stack at all, which is why the vehicle-switch crash
+        // left nothing in the log.
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
-            if (!LoggingEnabled) return;
             McLog.Error("UnhandledException",
                 e.ExceptionObject as Exception ?? new Exception(e.ExceptionObject?.ToString() ?? "?"));
         };
 
         AppDomain.CurrentDomain.FirstChanceException += (_, e) =>
         {
-            if (!LoggingEnabled) return;
             var n = e.Exception.GetType().Name;
             if (n is "VkResultError" or "SEHException" or "AccessViolationException"
-                  or "DllNotFoundException" or "EntryPointNotFoundException")
+                  or "DllNotFoundException" or "EntryPointNotFoundException"
+                  or "NullReferenceException")
                 McLog.Line($"first-chance {e.Exception.GetType().FullName}: {e.Exception.Message}");
         };
     }
@@ -104,6 +107,7 @@ public sealed class MinecraftKsaMod
         // SuperMeshRenderSystem.RenderTranslucencyPass and a light postfix on
         // Vehicle.OnPreRender.
         McWorldScreen.RequestPlay = PlayMinecraft;
+        McWorldScreen.RequestDisplay = SetDisplay;
         McWorldScreen.Install();
     }
 
@@ -120,8 +124,8 @@ public sealed class MinecraftKsaMod
         catch (Exception ex) { McLog.Error("PlayMinecraft", ex); }
     }
 
-    /// Exclusive display switch. World mode starts stopped so the green plates
-    /// with their Play buttons are what you see first.
+    /// Exclusive display switch, driven from the Screen Spawner radios. World
+    /// mode starts stopped so the green plates with their Play buttons show.
     internal void SetDisplay(McDisplayMode mode)
     {
         try
@@ -185,17 +189,28 @@ public sealed class MinecraftKsaMod
     [StarMapAfterGui]
     public void OnAfterGui(double dt)
     {
+        if (McDebug.ShuttingDown) return;
+
         try { _window?.Draw(dt); }
         catch (Exception ex) { McLog.Error("OnAfterGui", ex); }
 
-        // Nearest-hit interaction, lighting sample tick, and the settings window.
+        // Part sync, curved-mesh build, nearest-hit interaction, Screen Spawner.
         try { McWorldScreen.OnFrame(); }
         catch (Exception ex) { McLog.Error("WorldScreen", ex); }
+
+        try { McMenu.DrawDebugWindow(); }
+        catch (Exception ex) { McLog.Error("DebugWindow", ex); }
     }
 
     [StarMapUnload]
     public void Unload()
     {
+        // FIRST. The abnormal-exit log shows the pipeline cache being saved
+        // (renderer teardown) before two GLFW NotInitialized errors — those
+        // were our two ApplyCursor(false) calls. Everything below now checks
+        // this flag before touching GLFW or the device.
+        McDebug.ShuttingDown = true;
+
         Log("Unload begin");
 
         McMenu.Detach();
@@ -209,14 +224,16 @@ public sealed class MinecraftKsaMod
         _scrollPatch?.Dispose();
 
         // Before TeardownSession: the world renderer's descriptor sets still
-        // reference the texture view, so retire it first (it waits idle).
+        // reference the texture view. Uninstall itself skips device work when
+        // shutting down.
         McWorldScreen.Uninstall();
 
         TeardownSession();
 
         if (_contextCreated)
         {
-            McNative.mc_destroy_context();
+            try { McNative.mc_destroy_context(); }
+            catch (Exception ex) { McLog.Error("mc_destroy_context", ex); }
             _contextCreated = false;
         }
 
