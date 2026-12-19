@@ -64,7 +64,6 @@ internal sealed unsafe class McTexture : IMcTexture
     public bool Ready => _registered;
     public ImTextureRef Ref => _ref;
     public string Diag => _registered ? $"{_w}x{_h} vk" : "no texture";
-
     public VkImageView View => _view;
     public int Width => _w;
     public int Height => _h;
@@ -75,7 +74,13 @@ internal sealed unsafe class McTexture : IMcTexture
         McLog.Line(m);
     }
 
-    public void Upload(byte[] rgba, int w, int h)
+    /// Interface entry point: bottom-up, as glReadPixels delivers it.
+    public void Upload(byte[] rgba, int w, int h) => Upload(rgba, w, h, false);
+
+    /// flipRows writes the source rows in reverse order, producing a top-down
+    /// image. Needed for surfaces whose UVs follow the glTF/stb convention
+    /// (v = 0 at the image top) — i.e. the monitor part's own screen mesh.
+    public void Upload(byte[] rgba, int w, int h, bool flipRows)
     {
         if (McDebug.ShuttingDown) return;
         if (w < 1 || h < 1 || rgba.Length < w * h * 4) return;
@@ -89,8 +94,7 @@ internal sealed unsafe class McTexture : IMcTexture
             if (now - _lastRecreateMs < 250) return;   // silent; retried next frame
             _lastRecreateMs = now;
             _recreates++;
-
-            Log($"Create #{_recreates} {w}x{h}");
+            Log($"Create #{_recreates} {w}x{h}{(flipRows ? " flipped" : "")}");
             ReleaseImage();          // keeps _pool alive across the resize
             Create(w, h);
         }
@@ -103,7 +107,7 @@ internal sealed unsafe class McTexture : IMcTexture
             return;
         }
 
-        Copy(rgba, w, h);
+        Copy(rgba, w, h, flipRows);
 
         if (!_registered)
         {
@@ -155,6 +159,7 @@ internal sealed unsafe class McTexture : IMcTexture
             throw new Exception($"[MinecraftKSA] no device-local memory type for bits 0x{(uint)req.MemoryTypeBits:X}");
 
         Log($"alloc image size={req.Size} typeIndex={typeIndex} bits=0x{(uint)req.MemoryTypeBits:X}");
+
         var ai = new VkMemoryAllocateInfo
         {
             AllocationSize = (ByteSize64)req.Size,
@@ -183,7 +188,7 @@ internal sealed unsafe class McTexture : IMcTexture
         LastInfo = $"{w}x{h} imageMem={req.Size} typeIndex={typeIndex}";
     }
 
-    private void Copy(byte[] rgba, int w, int h)
+    private void Copy(byte[] rgba, int w, int h, bool flipRows)
     {
         var renderer = Program.GetRenderer();
         _pool ??= renderer.Allocator.CreateStagingPool(renderer.Graphics, 1);
@@ -193,7 +198,17 @@ internal sealed unsafe class McTexture : IMcTexture
         // Always request the same ByteSize, then copy only the used prefix.
         BufferEx staging = _pool.AddStagingBuffer(ByteSize.Of(StagingBytes));
         using (var mapped = staging.Map<BufferEx>())
-            rgba.AsSpan(0, bytes).CopyTo(mapped.AsSpan<byte>());
+        {
+            var dst = mapped.AsSpan<byte>();
+            var src = rgba.AsSpan(0, bytes);
+            if (flipRows)
+            {
+                int stride = w * 4;
+                for (int y = 0; y < h; y++)
+                    src.Slice((h - 1 - y) * stride, stride).CopyTo(dst.Slice(y * stride, stride));
+            }
+            else src.CopyTo(dst);
+        }
 
         var cmd = _pool.NextCommandBuffer();
         cmd.Begin<CommandBuffer>(new VkCommandBufferBeginInfo
@@ -218,6 +233,7 @@ internal sealed unsafe class McTexture : IMcTexture
             Image = _image,
             SubresourceRange = sub,
         };
+
         var bufBar = new VkBufferMemoryBarrier
         {
             SrcAccessMask = VkAccessFlags.HostWriteBit,

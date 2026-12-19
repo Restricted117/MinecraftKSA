@@ -18,13 +18,19 @@ namespace MinecraftKSA;
 
 /// Many world-space panels across many vessels, one Minecraft instance.
 ///
-/// Each screen owns its host Vehicle, so switching vessels no longer deletes
-/// or repositions anything. The shared game texture means descriptor sets are
-/// per-source (game / plate / plate-hover), not per-instance.
+/// Two kinds of instance, both drawn by the same unlit technique:
+///   - free screens: a unit quad with runtime curvature
+///   - monitor parts: the part's own screen geometry, keyed per MeshReference
+///     so variants sharing a mesh share a buffer. Drawn 2 mm proud of the
+///     engine's placeholder, which is what shows in the editor.
 ///
-/// Curvature: cylindrical bend about the panel's Y axis, generated on the CPU
-/// and cached per (degrees, convex). The surface is unlit, so bending needs no
-/// normal recomputation. Picking is an analytic ray-cylinder intersection.
+/// Anchoring is by Part.InstanceId, never Part.Id — the latter is the template
+/// id and repeats across instances of the same part.
+///
+/// Curvature: Y bends across the width, X across the height, Both is a spherical
+/// cap. Generated on the CPU, cached per (degrees, convex, axis). The surface is
+/// unlit so bending needs no normal recomputation. Picking is analytic:
+/// ray-cylinder for Y/X, ray-sphere for Both.
 ///
 /// Render: postfix on SuperMeshRenderSystem.RenderTranslucencyPass.
 /// Light:  postfix on Vehicle.OnPreRender — fires per vessel.
@@ -33,6 +39,9 @@ namespace MinecraftKSA;
 internal static unsafe class McWorldScreen
 {
     public enum AnchorMode { Billboard, Part }
+
+    /// Which axis the panel bends about. Y matches the original horizontal curve.
+    public enum BendAxis { Y, X, Both }
 
     public sealed class Screen
     {
@@ -50,8 +59,18 @@ internal static unsafe class McWorldScreen
         public uint PartInstanceId;
         public bool Seen;
 
-        /// Empty + Anchor==Part means auto: first non-subpart of the host.
-        public string PartId = "";
+        /// Monitor-part proxy: the surface is the part's own screen mesh, so
+        /// picking, the light frame and the draw all come from it rather than
+        /// from a quad built out of WidthMeters/OffsetY.
+        public bool HitOnly;
+
+        /// Resolved screen mesh for a proxy. Key into the geometry and GPU
+        /// buffer caches, so variants sharing a mesh share both.
+        public MeshReference? PartScreenMesh;
+
+        /// Anchor target for free screens. 0 = auto (first non-subpart).
+        public uint AnchorInstanceId;
+
         public float WidthMeters = 2.0f;
         public float HeightMeters = 1.125f;
         public float OffsetX = 0.0f;
@@ -60,12 +79,16 @@ internal static unsafe class McWorldScreen
         public float RotXDeg = 0.0f;
         public float RotYDeg = 0.0f;
         public float RotZDeg = 0.0f;
-        public float LightIntensity = 1.0f;
+        public float LightIntensity = 0.25f;
 
-        /// Arc angle in degrees. 0 = flat. Width is the ARC length.
+        /// Arc angle in degrees. 0 = flat. The bent dimension is the ARC length.
         public int CurvatureDeg = 0;
         /// true = centre bulges toward the viewer; false = edges do.
         public bool Convex = false;
+        public BendAxis Bend = BendAxis.Y;
+
+        /// Which Mk1 pod the IVA presets target. 0 = first.
+        public uint IvaPodInstanceId;
 
         public bool Hovered;
         public float HitT, U, V;
@@ -76,8 +99,10 @@ internal static unsafe class McWorldScreen
             Name = Name + " copy",
             Enabled = Enabled,
             Anchor = Anchor,
-            PartId = PartId,
             HostVehicle = HostVehicle,
+            AnchorInstanceId = AnchorInstanceId,
+            HitOnly = HitOnly,
+            PartScreenMesh = PartScreenMesh,
             WidthMeters = WidthMeters,
             HeightMeters = HeightMeters,
             OffsetX = OffsetX,
@@ -89,6 +114,8 @@ internal static unsafe class McWorldScreen
             LightIntensity = LightIntensity,
             CurvatureDeg = CurvatureDeg,
             Convex = Convex,
+            Bend = Bend,
+            IvaPodInstanceId = IvaPodInstanceId,
         };
     }
 
@@ -111,11 +138,10 @@ internal static unsafe class McWorldScreen
     public static bool SettingsOpen = false;
     public static double LookSensitivity = 1.0;
 
-    /// Multiplier on every placement field's drag speed.Shown as
-    /// "slider sensitivity" in the Screen Spawner.
+    /// Multiplier on every placement field's drag speed.
     public static float InputSensitivity = 2.0f;
 
-    /// Beyond this camera distance the panel stops drawing the game.
+    /// Beyond this camera distance the panel stops drawing / interacting.
     public static float MaxRenderDistanceM = 1000f;
 
     public static bool LightEnabled = true;
@@ -131,8 +157,7 @@ internal static unsafe class McWorldScreen
     /// Set by the mod: display-mode switch, driven from the settings window.
     public static Action<McDisplayMode>? RequestDisplay;
 
-    // Resolution is a property of the single Minecraft instance, not of a
-    // screen, so the pending values live here rather than per-Screen.
+    // Resolution belongs to the single Minecraft instance, not to a screen.
     private static int _pendingW, _pendingH;
     private static bool _pendingInit;
 
@@ -172,6 +197,7 @@ internal static unsafe class McWorldScreen
     private static double2 _lastCursor;
     private static string _rayDebug = "";
     private static string _lightDebug = "light: idle";
+    private static float2 _rayNdc;
 
     private static McTexture? _plateNormal, _plateHover;
 
@@ -194,11 +220,127 @@ internal static unsafe class McWorldScreen
         return tree is not null && !tree.IsDisposed;
     }
 
-    // ================= curved geometry cache =================
+    /// Disambiguates instances of the same template. KSA's own part menus use
+    /// the same DisplayName + InstanceId pairing.
+    private static string PartLabel(Part p) => $"{p.DisplayName} #{p.InstanceId}";
+
+    // ================= IVA screen presets =================
+
+    /// Template id of the Mk1 command pod. UPDATE to the real id — the label
+    /// under the preset buttons shows what actually matched.
+    private const string Mk1PodTemplateId = "CoreCommandA_Prefab_Mk1";
+
+    /// Measured IVA transforms. X/Y/Z and W/H are metres, Rx/Ry/Rz degrees.
+    /// Brightness is the point-light scalar. When CurvatureDeg is non-zero, W
+    /// (or H for an X bend) becomes the ARC length.
+    private readonly struct IvaPreset
+    {
+        public readonly float X, Y, Z, Rx, Ry, Rz, W, H, Brightness;
+        public readonly int CurvatureDeg;
+        public readonly bool Convex;
+        public readonly BendAxis Bend;
+
+        public IvaPreset(float x, float y, float z, float rx, float ry, float rz,
+                         float w, float h,
+                         float bright = 0.25f, int curve = 0, bool convex = false,
+                         BendAxis axis = BendAxis.Y)
+        {
+            X = x; Y = y; Z = z;
+            Rx = rx; Ry = ry; Rz = rz;
+            W = w; H = h;
+            Brightness = bright;
+            CurvatureDeg = curve;
+            Convex = convex;
+            Bend = axis;
+        }
+    }
+
+    private static readonly IvaPreset IvaLeft = new(
+        x: 0.126f, y: -0.43f, z: -0.19f, rx: -90f, ry: 0.0f, rz: 75.0f,
+        w: 0.35f, h: 0.25f,
+        bright: 0.25f, curve: 0, convex: false, axis: BendAxis.Y);
+
+    private static readonly IvaPreset IvaRight = new(
+        x: 0.14f, y: 0.429f, z: -0.19f, rx: 90f, ry: 180f, rz: -75f,
+        w: 0.35f, h: 0.25f,
+        bright: 0.25f, curve: 0, convex: false, axis: BendAxis.Y);
+
+    private static readonly IvaPreset IvaCenter = new(
+        x: 0.156f, y: 0.0f, z: -0.295f, rx: -90f, ry: 0.0f, rz: 90f,
+        w: 0.48f, h: 0.34f,
+        bright: 0.25f, curve: 0, convex: false, axis: BendAxis.Y);
+
+    private static readonly IvaPreset IvaCenterUltraWideCurved = new(
+        x: 0.156f, y: 0.0f, z: -0.295f, rx: -90f, ry: 0.0f, rz: 90f,
+        w: 1.0f, h: 0.34f,
+        bright: 0.25f, curve: 60, convex: false, axis: BendAxis.Y);
+
+    /// Reused each draw so the settings window doesn't allocate per frame.
+    private static readonly List<Part> _pods = new();
+
+    private static void ApplyIva(Screen s, Part pod, in IvaPreset p)
+    {
+        s.Anchor = AnchorMode.Part;
+        s.AnchorInstanceId = pod.InstanceId;   // not pod.Id — that's the template
+        s.OffsetX = p.X; s.OffsetY = p.Y; s.OffsetZ = p.Z;
+        s.RotXDeg = p.Rx; s.RotYDeg = p.Ry; s.RotZDeg = p.Rz;
+        s.WidthMeters = p.W;
+        s.HeightMeters = p.H;
+        s.LightIntensity = p.Brightness;
+        s.Bend = p.Bend;
+        s.Convex = p.Convex;
+        // Both mode folds past ~127 deg; clamp so a preset can't exceed it.
+        s.CurvatureDeg = Math.Clamp(p.CurvatureDeg, 0, MaxArcFor(p.Bend));
+    }
+
+    private static bool HasToken(Part p, string token)
+        => p.Template.Id.Contains(token, StringComparison.OrdinalIgnoreCase)
+        || (p.DisplayName?.Contains(token, StringComparison.OrdinalIgnoreCase) ?? false);
+
+    /// Exact template id first; the loose fallback only runs if none matched.
+    private static void CollectMk1Pods(Vehicle? veh)
+    {
+        _pods.Clear();
+        if (veh is null || veh.IsDisposed) return;
+        var tree = veh.Parts;
+        if (tree is null || tree.IsDisposed) return;
+
+        foreach (Part p in tree.Parts)
+            if (string.Equals(p.Template.Id, Mk1PodTemplateId, StringComparison.OrdinalIgnoreCase))
+                _pods.Add(p);
+
+        if (_pods.Count > 0) return;
+
+        foreach (Part p in tree.Parts)
+        {
+            if (!HasToken(p, "Mk1") && !HasToken(p, "Mk 1")) continue;
+            if (HasToken(p, "Command") || HasToken(p, "Capsule") || HasToken(p, "Pod"))
+                _pods.Add(p);
+        }
+    }
+
+    /// Stored InstanceId -> current index. Falls back to the first pod if the
+    /// remembered one is gone; the id is kept so an undo restores the choice.
+    private static int ResolvePodIndex(Screen s)
+    {
+        if (s.IvaPodInstanceId == 0) return 0;
+        for (int i = 0; i < _pods.Count; i++)
+            if (_pods[i].InstanceId == s.IvaPodInstanceId) return i;
+        return 0;
+    }
+
+    // ================= mesh buffers =================
+
+    /// Both mode reaches the corner at theta/sqrt(2). Past ~127 deg that
+    /// exceeds a hemisphere and the cap folds back on itself.
+    private const int MaxArcBoth = 120;
+    private const int MaxArcSingle = 180;
+
+    private static int MaxArcFor(BendAxis axis) => axis == BendAxis.Both ? MaxArcBoth : MaxArcSingle;
 
     private sealed class CurvedMesh
     {
-        // BufferEx is a struct; default is fine because BuildCurved assigns
+        // BufferEx is a struct; default is fine because the builders assign
         // both before the mesh is ever used.
         public BufferEx Pos;
         public BufferEx Uv;
@@ -206,58 +348,95 @@ internal static unsafe class McWorldScreen
         public void Dispose() { Pos.Dispose(); Uv.Dispose(); }
     }
 
-    // Bounded: 180 degrees x 2 signs. Generated in OnFrame, never mid-draw.
-    private static readonly Dictionary<(int Deg, bool Convex), CurvedMesh> _meshes = new();
+    private static readonly Dictionary<(int Deg, bool Convex, BendAxis Axis), CurvedMesh> _meshes = new();
 
-    private static float3 CurvePoint(float s, float y, float theta, float r, float sigma, float zOff)
+    /// One entry per distinct screen mesh. Variants sharing a mesh share a
+    /// buffer; variants with different meshes each get their own.
+    private static readonly Dictionary<MeshReference, CurvedMesh> _partMeshes = new();
+
+    /// s and t are both in [-0.5, 0.5]. Along either centre line, Both reduces
+    /// exactly to the cylindrical curve, so arc length is preserved per axis.
+    private static float3 CurvePoint(float s, float t, float theta, float r,
+                                     float sigma, float zOff, BendAxis axis)
     {
-        float phi = s * theta;
-        return new float3(r * MathF.Sin(phi), y, sigma * r * (1f - MathF.Cos(phi)) + zOff);
+        float u = s * theta, v = t * theta;
+
+        if (axis == BendAxis.X)
+            return new float3(s, r * MathF.Sin(v), sigma * r * (1f - MathF.Cos(v)) + zOff);
+
+        if (axis == BendAxis.Both)
+        {
+            float a = MathF.Sqrt(u * u + v * v);
+            if (a < 1e-6f) return new float3(0f, 0f, zOff);
+            float sa = MathF.Sin(a);
+            return new float3(r * sa * (u / a),
+                              r * sa * (v / a),
+                              sigma * r * (1f - MathF.Cos(a)) + zOff);
+        }
+
+        return new float3(r * MathF.Sin(u), t, sigma * r * (1f - MathF.Cos(u)) + zOff);
     }
 
-    private static void CurveParams(int deg, bool convex,
+    private static void CurveParams(int deg, bool convex, BendAxis axis,
                                     out float theta, out float r, out float sigma, out float zOff)
     {
         theta = deg * (MathF.PI / 180f);
         r = 1f / theta;                       // unit arc length
         sigma = convex ? -1f : 1f;
-        float sag = r * (1f - MathF.Cos(theta * 0.5f));
+
+        // Deepest point: the edge for a single axis, the corner for Both.
+        float maxAngle = axis == BendAxis.Both ? theta * 0.70710678f : theta * 0.5f;
+        float sag = r * (1f - MathF.Cos(maxAngle));
         // Convex edges would sink behind the mount plane; lift the whole arc.
         zOff = convex ? sag : 0f;
     }
 
-    private static CurvedMesh BuildCurved(int deg, bool convex, Renderer r)
+    private static CurvedMesh BuildCurved(int deg, bool convex, BendAxis axis, Renderer r)
     {
-        CurveParams(deg, convex, out float theta, out float rad, out float sigma, out float zOff);
+        CurveParams(deg, convex, axis, out float theta, out float rad, out float sigma, out float zOff);
 
         int segs = Math.Clamp((int)MathF.Ceiling(deg / 4f), 2, 96);
-        int verts = segs * 6;
+        int segsS = axis == BendAxis.X ? 1 : segs;
+        int segsT = axis == BendAxis.Y ? 1 : segs;
+        if (axis == BendAxis.Both)
+        {
+            // Both subdivides two axes, so the quad count is squared.
+            segsS = segsT = Math.Min(segs, 32);
+        }
+
+        int verts = segsS * segsT * 6;
         var pos = new float3[verts];
         var uv = new float2[verts];
 
         int k = 0;
-        for (int i = 0; i < segs; i++)
+        for (int i = 0; i < segsS; i++)
         {
-            float s0 = -0.5f + (float)i / segs;
-            float s1 = -0.5f + (float)(i + 1) / segs;
+            float s0 = -0.5f + (float)i / segsS;
+            float s1 = -0.5f + (float)(i + 1) / segsS;
 
-            float3 bl = CurvePoint(s0, -0.5f, theta, rad, sigma, zOff);
-            float3 tl = CurvePoint(s0, 0.5f, theta, rad, sigma, zOff);
-            float3 br = CurvePoint(s1, -0.5f, theta, rad, sigma, zOff);
-            float3 tr = CurvePoint(s1, 0.5f, theta, rad, sigma, zOff);
+            for (int j = 0; j < segsT; j++)
+            {
+                float t0 = -0.5f + (float)j / segsT;
+                float t1 = -0.5f + (float)(j + 1) / segsT;
 
-            // v = 1 at the geometric top, matching the bottom-up texture store.
-            float2 uvBl = new float2(s0 + 0.5f, 0f);
-            float2 uvTl = new float2(s0 + 0.5f, 1f);
-            float2 uvBr = new float2(s1 + 0.5f, 0f);
-            float2 uvTr = new float2(s1 + 0.5f, 1f);
+                float3 bl = CurvePoint(s0, t0, theta, rad, sigma, zOff, axis);
+                float3 tl = CurvePoint(s0, t1, theta, rad, sigma, zOff, axis);
+                float3 br = CurvePoint(s1, t0, theta, rad, sigma, zOff, axis);
+                float3 tr = CurvePoint(s1, t1, theta, rad, sigma, zOff, axis);
 
-            pos[k] = tl; uv[k++] = uvTl;
-            pos[k] = tr; uv[k++] = uvTr;
-            pos[k] = br; uv[k++] = uvBr;
-            pos[k] = tl; uv[k++] = uvTl;
-            pos[k] = br; uv[k++] = uvBr;
-            pos[k] = bl; uv[k++] = uvBl;
+                // v = 1 at the geometric top, matching the bottom-up texture store.
+                float2 uvBl = new float2(s0 + 0.5f, t0 + 0.5f);
+                float2 uvTl = new float2(s0 + 0.5f, t1 + 0.5f);
+                float2 uvBr = new float2(s1 + 0.5f, t0 + 0.5f);
+                float2 uvTr = new float2(s1 + 0.5f, t1 + 0.5f);
+
+                pos[k] = tl; uv[k++] = uvTl;
+                pos[k] = tr; uv[k++] = uvTr;
+                pos[k] = br; uv[k++] = uvBr;
+                pos[k] = tl; uv[k++] = uvTl;
+                pos[k] = br; uv[k++] = uvBr;
+                pos[k] = bl; uv[k++] = uvBl;
+            }
         }
 
         return new CurvedMesh
@@ -274,16 +453,52 @@ internal static unsafe class McWorldScreen
         Renderer? r = null;
         foreach (var s in Instances)
         {
-            if (!s.Enabled || s.CurvatureDeg <= 0) continue;
-            var key = (s.CurvatureDeg, s.Convex);
+            if (!s.Enabled || s.HitOnly || s.CurvatureDeg <= 0) continue;
+            var key = (s.CurvatureDeg, s.Convex, s.Bend);
             if (_meshes.ContainsKey(key)) continue;
             r ??= Program.GetRenderer();
-            _meshes[key] = BuildCurved(key.Item1, key.Item2, r);
+            _meshes[key] = BuildCurved(key.Item1, key.Item2, key.Item3, r);
+        }
+    }
+
+    /// Part screen geometry, expanded to a non-indexed triangle list with V
+    /// flipped: glTF UVs are v=0 at the image top, our textures are bottom-up.
+    private static void EnsurePartMeshes()
+    {
+        Renderer? r = null;
+        foreach (var s in Instances)
+        {
+            if (!s.HitOnly || !s.Enabled) continue;
+            if (!McMonitorPart.EnsureMeshCache(s)) continue;
+
+            MeshReference? mesh = s.PartScreenMesh;
+            if (mesh is null || _partMeshes.ContainsKey(mesh)) continue;
+            if (McMonitorPart.GeometryFor(mesh) is not { } g || g.Idx.Length < 3) continue;
+
+            int n = g.Idx.Length;
+            var pos = new float3[n];
+            var uv = new float2[n];
+            for (int i = 0; i < n; i++)
+            {
+                int k = g.Idx[i];
+                pos[i] = g.Pos[k];
+                uv[i] = new float2(g.Uv[k].X, 1f - g.Uv[k].Y);
+            }
+
+            r ??= Program.GetRenderer();
+            _partMeshes[mesh] = new CurvedMesh
+            {
+                Pos = CreateBuffer(r, "McWorldScreen partPos", pos),
+                Uv = CreateBuffer(r, "McWorldScreen partUv", uv),
+                Verts = n,
+            };
+            McLog.Line($"part screen mesh '{mesh.Id}': {n} verts, {_partMeshes.Count} cached");
         }
     }
 
     private static CurvedMesh? Lookup(Screen s)
-        => s.CurvatureDeg > 0 && _meshes.TryGetValue((s.CurvatureDeg, s.Convex), out var m) ? m : null;
+        => s.CurvatureDeg > 0 && _meshes.TryGetValue((s.CurvatureDeg, s.Convex, s.Bend), out var m)
+            ? m : null;
 
     // ================= install =================
 
@@ -373,11 +588,15 @@ internal static unsafe class McWorldScreen
                 _plateNormal?.Dispose();
                 _plateHover?.Dispose();
                 foreach (var m in _meshes.Values) m.Dispose();
+                foreach (var m in _partMeshes.Values) m.Dispose();
             }
             catch (Exception ex) { McLog.Error("world screen dispose", ex); }
         }
 
         _meshes.Clear();
+        _partMeshes.Clear();
+        McMonitorPart.ClearGeometry();
+        _pods.Clear();
         _renderer = null;
         _plateNormal = null;
         _plateHover = null;
@@ -516,6 +735,7 @@ internal static unsafe class McWorldScreen
     }
 
     /// Fires once per vessel. Emit only for screens hosted by THIS vessel.
+    /// Part proxies use the real mesh frame; free screens use their quad model.
     public static void PreRenderPostfix(Vehicle __instance, IViewport inViewport)
     {
         if (!LightEnabled || !WorldOn) return;
@@ -543,6 +763,25 @@ internal static unsafe class McWorldScreen
             {
                 if (!s.Enabled || s.LightIntensity <= 0f) continue;
                 if (s.HostVehicle != __instance) continue;
+
+                // Part proxy: the light frame comes from the real mesh, not a
+                // quad built from WidthMeters/OffsetY.
+                if (s.HitOnly)
+                {
+                    if (!McMonitorPart.TryGetScreenFrame(s, cam,
+                            out float3 pc, out float3 pn, out float pspan)) continue;
+                    if (!WithinRange(MathF.Sqrt(float3.Dot(pc, pc)))) continue;
+
+                    float3 lp = pc + pn * (0.05f + 0.25f * pspan);
+                    Program.LightSystem.CreateLightInstance(
+                        Light.CreatePointLight(new double3(lp.X, lp.Y, lp.Z),
+                                               pspan * 2f, colour, s.LightIntensity,
+                                               ELightFlags.CastsShadows | ELightFlags.SoftShadows),
+                        inViewport);
+                    emitted++;
+                    continue;
+                }
+
                 if (!TryComputeModelEgo(out float4x4 model, s, cam)) continue;
                 if (!InRange(model)) continue;
                 if (EmitOne(inViewport, model, colour, s)) emitted++;
@@ -574,9 +813,11 @@ internal static unsafe class McWorldScreen
         float3 centre = float3.Transform(SurfaceCentreLocal(s), model);
 
         // Chord, not arc length, is the physical extent that matters for falloff.
-        float chord = ChordFraction(s.CurvatureDeg) * w;
-        float radius = MathF.Max(chord, h) * 2f;
-        float3 pos = centre + n * (0.05f + 0.25f * MathF.Min(chord, h));
+        float frac = ChordFraction(s.CurvatureDeg);
+        float chordW = s.Bend == BendAxis.X ? w : frac * w;
+        float chordH = s.Bend == BendAxis.Y ? h : frac * h;
+        float radius = MathF.Max(chordW, chordH) * 2f;
+        float3 pos = centre + n * (0.05f + 0.25f * MathF.Min(chordW, chordH));
 
         // Always shadow-casting, matching KSA's own exhaust lights.
         const ELightFlags flags = ELightFlags.CastsShadows | ELightFlags.SoftShadows;
@@ -591,11 +832,11 @@ internal static unsafe class McWorldScreen
     private static float3 SurfaceCentreLocal(Screen s)
     {
         if (s.CurvatureDeg <= 0) return float3.Zero;
-        CurveParams(s.CurvatureDeg, s.Convex, out _, out _, out _, out float zOff);
+        CurveParams(s.CurvatureDeg, s.Convex, s.Bend, out _, out _, out _, out float zOff);
         return new float3(0f, 0f, zOff);
     }
 
-    /// Chord / arc-length ratio. 1 when flat.
+    /// Chord / arc-length ratio along a bent centre line. 1 when flat.
     private static float ChordFraction(int deg)
     {
         if (deg <= 0) return 1f;
@@ -616,8 +857,15 @@ internal static unsafe class McWorldScreen
             catch (Exception ex) { McLog.Error("monitor part sync", ex); }
         }
 
+        // Only does anything when BindlessScreen is on.
+        try { McMonitorPart.Tick(); }
+        catch (Exception ex) { McLog.Error("monitor part tick", ex); }
+
         try { EnsureMeshes(); }
         catch (Exception ex) { McLog.Error("curved mesh build", ex); }
+
+        try { EnsurePartMeshes(); }
+        catch (Exception ex) { McLog.Error("part mesh build", ex); }
 
         try { TickInteraction(); }
         catch (Exception ex) { McLog.Error("world screen input", ex); }
@@ -631,9 +879,10 @@ internal static unsafe class McWorldScreen
     private static bool InRange(float4x4 model)
     {
         float3 c = new float3(model.M41, model.M42, model.M43);
-        float limit = MathF.Max(1f, MaxRenderDistanceM);
-        return float3.Dot(c, c) <= limit * limit;
+        return WithinRange(MathF.Sqrt(float3.Dot(c, c)));
     }
+
+    private static bool WithinRange(float metres) => metres <= MathF.Max(1f, MaxRenderDistanceM);
 
     private static void TickInteraction()
     {
@@ -652,18 +901,38 @@ internal static unsafe class McWorldScreen
 
         var io = ImGui.GetIO();
 
+        // One ray per frame, not one matrix inverse per instance.
+        bool haveRay = TryMouseRay(cam, io.MousePos, out float3 dir);
+
         Screen? best = null;
         float bestT = float.MaxValue, bestU = 0f, bestV = 0f;
-        foreach (var s in Instances)
+
+        if (haveRay)
         {
-            if (!s.Enabled) continue;
-            if (!TryComputeModelEgo(out float4x4 model, s, cam)) continue;
-            float3 mc = new float3(model.M41, model.M42, model.M43);
-            s.DistanceM = MathF.Sqrt(float3.Dot(mc, mc));
-            if (!InRange(model)) continue;
-            if (!TryHit(model, cam, io.MousePos, s, out float u, out float v, out float t)) continue;
-            if (t >= bestT) continue;
-            best = s; bestT = t; bestU = u; bestV = v;
+            foreach (var s in Instances)
+            {
+                if (!s.Enabled) continue;
+
+                // Monitor-part proxy: distance comes from the raycast against
+                // the real mesh, not a synthetic quad model.
+                if (s.HitOnly)
+                {
+                    if (!McMonitorPart.TryHitProxy(s, dir, out float pu, out float pv, out float pt))
+                        continue;
+                    s.DistanceM = pt;
+                    if (!WithinRange(pt) || pt >= bestT) continue;
+                    best = s; bestT = pt; bestU = pu; bestV = pv;
+                    continue;
+                }
+
+                if (!TryComputeModelEgo(out float4x4 model, s, cam)) continue;
+                float3 mc = new float3(model.M41, model.M42, model.M43);
+                s.DistanceM = MathF.Sqrt(float3.Dot(mc, mc));
+                if (!InRange(model)) continue;
+                if (!TryHit(model, dir, s, out float u, out float v, out float t)) continue;
+                if (t >= bestT) continue;
+                best = s; bestT = t; bestU = u; bestV = v;
+            }
         }
 
         if (best is not null)
@@ -673,14 +942,18 @@ internal static unsafe class McWorldScreen
             if (!_loggedHit)
             {
                 _loggedHit = true;
-                McLog.Line($"world screen hit '{best.Name}' on '{best.HostVehicle?.Id}'");
+                McLog.Line($"world screen hit '{best.Name}' on '{best.HostVehicle?.Id}'" +
+                           (best.HitOnly ? " (part)" : ""));
             }
         }
 
         bool hit = best is not null;
         _rayDebug = hit
-            ? $"'{best!.Name}' t={bestT:F1}m uv=({bestU:F3},{bestV:F3}) HIT"
-            : "no panel under cursor";
+            ? $"'{best!.Name}'{(best.HitOnly ? " [part]" : "")} t={bestT:F1}m " +
+              $"uv=({bestU:F3},{bestV:F3}) ndc=({_rayNdc.X:F3},{_rayNdc.Y:F3}) HIT"
+            : haveRay
+                ? $"no panel under cursor  ndc=({_rayNdc.X:F3},{_rayNdc.Y:F3})"
+                : "cursor outside viewport";
 
         // ---- stopped: the plate's Play button ------------------------------
         if (!Playing)
@@ -720,6 +993,13 @@ internal static unsafe class McWorldScreen
         if (gameGrab && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
         {
             Engage(best!);
+
+            // The engaging click must ALSO reach Minecraft. The raw GLFW
+            // handler dropped it (capture wasn't set when the press arrived),
+            // so without this every GUI button needed two clicks: one to
+            // focus, one to act. The release arrives via the raw handler.
+            game.Enqueue(new McInput(McInput.Button, 0, McNative.GLFW_PRESS));
+
             Status = $"captured '{best!.Name}'";
             return;
         }
@@ -752,38 +1032,48 @@ internal static unsafe class McWorldScreen
         }
     }
 
-    /// Ray vs the panel surface. Flat panels use the plane path; curved panels
-    /// use an analytic ray-cylinder in model-local space. UV in [0,1], v = 1 at
-    /// the top. t is ego distance so instances can be depth-sorted.
-    private static bool TryHit(float4x4 model, Camera cam, float2 mouse, Screen s,
-                               out float u, out float v, out float t)
+    /// Ego-space ray through the cursor. The camera is the ego origin, so the
+    /// ray starts at zero and only the direction is needed.
+    ///
+    /// NDC is computed against the GAME viewport's rect, not ImGui's main
+    /// viewport. Those differ under DPI-scaled viewports or when the game
+    /// viewport doesn't fill the window, and using the wrong one skews every
+    /// ray so hits land offset from where the cursor visually is.
+    private static bool TryMouseRay(Camera cam, float2 mouse, out float3 dir)
     {
-        u = v = 0f; t = 0f;
+        dir = float3.Zero;
 
-        var vp = ImGui.GetMainViewport();
-        float2 pos = vp.Pos, size = vp.Size;
-        if (size.X < 1f || size.Y < 1f) return false;
+        IGameViewport vp = Program.MainViewport;
+        float2 pos = vp.Position;
+        int2 size = vp.Size;
+        if (size.X < 1 || size.Y < 1) return false;
 
         float nx = (mouse.X - pos.X) / size.X * 2f - 1f;
         float ny = (mouse.Y - pos.Y) / size.Y * 2f - 1f;
+        _rayNdc = new float2(nx, ny);
         if (nx < -1f || nx > 1f || ny < -1f || ny > 1f) return false;
 
         if (!float4x4.Invert(cam.MVP.viewProjection, out float4x4 invVP)) return false;
 
-        // Ego origin is the camera. Sample a MID depth — NDC z=0 is the far
-        // plane, at infinity in reverse-Z, so its W collapses to ~0.
+        // Sample a MID depth — NDC z=0 is the far plane, at infinity in
+        // reverse-Z, so its W collapses to ~0.
         float4 h = float4.Transform(new float4(nx, ny, 0.5f, 1f), invVP);
         if (MathF.Abs(h.W) < 1e-12f) return false;
 
         float3 p = h.XYZ / h.W;
         float pl = MathF.Sqrt(float3.Dot(p, p));
         if (pl < 1e-9f) return false;
-        float3 dir = p / pl;
 
-        return s.CurvatureDeg <= 0
-            ? HitPlane(model, dir, out u, out v, out t)
-            : HitCylinder(model, dir, s, out u, out v, out t);
+        dir = p / pl;
+        return true;
     }
+
+    /// Ray vs a free screen's surface. UV in [0,1], v = 1 at the top.
+    private static bool TryHit(float4x4 model, float3 dir, Screen s,
+                               out float u, out float v, out float t)
+        => s.CurvatureDeg <= 0
+            ? HitPlane(model, dir, out u, out v, out t)
+            : HitCurved(model, dir, s, out u, out v, out t);
 
     private static bool HitPlane(float4x4 model, float3 dir,
                                  out float u, out float v, out float t)
@@ -813,8 +1103,10 @@ internal static unsafe class McWorldScreen
         return u >= 0f && u <= 1f && v >= 0f && v <= 1f;
     }
 
-    private static bool HitCylinder(float4x4 model, float3 dirEgo, Screen s,
-                                    out float u, out float v, out float t)
+    /// Y and X are cylinders about the corresponding local axis; Both is a
+    /// sphere. All three share the centre (0, 0, sigma*rad + zOff) and radius.
+    private static bool HitCurved(float4x4 model, float3 dirEgo, Screen s,
+                                  out float u, out float v, out float t)
     {
         u = v = 0f; t = 0f;
 
@@ -824,18 +1116,33 @@ internal static unsafe class McWorldScreen
         float3 o = new float3(inv.M41, inv.M42, inv.M43);
         float3 d = float4.Transform(new float4(dirEgo, 0f), inv).XYZ;
 
-        CurveParams(s.CurvatureDeg, s.Convex,
+        CurveParams(s.CurvatureDeg, s.Convex, s.Bend,
                     out float theta, out float rad, out float sigma, out float zOff);
 
-        // Surface lies on a cylinder of radius rad about the local Y axis,
-        // centred at z = sigma*rad + zOff.
         float zc = sigma * rad + zOff;
         float wz = o.Z - zc;
 
-        float a = d.X * d.X + d.Z * d.Z;
-        if (a < 1e-12f) return false;                 // parallel to the axis
-        float b = 2f * (o.X * d.X + wz * d.Z);
-        float cc = o.X * o.X + wz * wz - rad * rad;
+        float a, b, cc;
+        if (s.Bend == BendAxis.Both)
+        {
+            a = d.X * d.X + d.Y * d.Y + d.Z * d.Z;
+            b = 2f * (o.X * d.X + o.Y * d.Y + wz * d.Z);
+            cc = o.X * o.X + o.Y * o.Y + wz * wz - rad * rad;
+        }
+        else if (s.Bend == BendAxis.X)
+        {
+            a = d.Y * d.Y + d.Z * d.Z;
+            b = 2f * (o.Y * d.Y + wz * d.Z);
+            cc = o.Y * o.Y + wz * wz - rad * rad;
+        }
+        else
+        {
+            a = d.X * d.X + d.Z * d.Z;
+            b = 2f * (o.X * d.X + wz * d.Z);
+            cc = o.X * o.X + wz * wz - rad * rad;
+        }
+
+        if (a < 1e-12f) return false;             // ray parallel to the axis
         float disc = b * b - 4f * a * cc;
         if (disc < 0f) return false;
 
@@ -853,10 +1160,37 @@ internal static unsafe class McWorldScreen
             if (tl <= 0f) continue;
 
             float3 hit = o + d * tl;
-            if (MathF.Abs(hit.Y) > 0.5f) continue;
+            float su, sv;                          // params in [-0.5, 0.5]
 
-            float phi = MathF.Atan2(hit.X, sigma * (zc - hit.Z));
-            if (MathF.Abs(phi) > half) continue;
+            if (s.Bend == BendAxis.Both)
+            {
+                // Recover the radial arc parameter, then split it back into s/t.
+                float vx = hit.X, vy = hit.Y;
+                float w = -sigma * (hit.Z - zc);
+                float rho = MathF.Sqrt(vx * vx + vy * vy);
+                float alpha = MathF.Atan2(rho, w);
+                float beta = MathF.Atan2(vy, vx);
+                su = alpha * MathF.Cos(beta) / theta;
+                sv = alpha * MathF.Sin(beta) / theta;
+            }
+            else if (s.Bend == BendAxis.X)
+            {
+                if (MathF.Abs(hit.X) > 0.5f) continue;
+                float psi = MathF.Atan2(hit.Y, sigma * (zc - hit.Z));
+                if (MathF.Abs(psi) > half) continue;
+                su = hit.X;
+                sv = psi / theta;
+            }
+            else
+            {
+                if (MathF.Abs(hit.Y) > 0.5f) continue;
+                float phi = MathF.Atan2(hit.X, sigma * (zc - hit.Z));
+                if (MathF.Abs(phi) > half) continue;
+                su = phi / theta;
+                sv = hit.Y;
+            }
+
+            if (MathF.Abs(su) > 0.5f + 1e-4f || MathF.Abs(sv) > 0.5f + 1e-4f) continue;
 
             // Local t is not ego distance (the model carries non-uniform scale).
             float3 ego = float3.Transform(hit, model);
@@ -864,8 +1198,8 @@ internal static unsafe class McWorldScreen
             if (te >= bestEgo) continue;
 
             bestEgo = te;
-            u = phi / theta + 0.5f;
-            v = hit.Y + 0.5f;
+            u = su + 0.5f;
+            v = sv + 0.5f;
             found = true;
         }
 
@@ -1014,11 +1348,38 @@ internal static unsafe class McWorldScreen
             foreach (var s in Instances)
             {
                 if (!s.Enabled) continue;
-                if (!TryComputeModelEgo(out float4x4 model, s, cam)) continue;
-                if (!InRange(model)) continue;
 
                 int slot = playing ? SlotGame : (s.Hovered ? SlotPlateHover : SlotPlate);
                 if (!_renderer.HasSource(slot)) continue;
+
+                // Monitor part: draw its own screen geometry, unlit.
+                if (s.HitOnly)
+                {
+                    if (s.PartScreenMesh is null ||
+                        !_partMeshes.TryGetValue(s.PartScreenMesh, out var pm)) continue;
+                    if (!McMonitorPart.TryGetScreenEgo(s, cam, out float4x4 ego)) continue;
+
+                    // The engine draws the placeholder at this exact surface
+                    // (that's what shows in the editor). Push our unlit quad
+                    // 2 mm along the authored normal so it wins the depth test
+                    // rather than relying on the compare op.
+                    if (McMonitorPart.TryGetScreenFrame(s, cam, out _, out float3 sn, out _))
+                        ego = ego * float4x4.CreateTranslation(sn * 0.002f);
+
+                    float3 ec = new float3(ego.M41, ego.M42, ego.M43);
+                    if (!WithinRange(MathF.Sqrt(float3.Dot(ec, ec)))) continue;
+
+                    if (slot != lastSlot)
+                    {
+                        _renderer.Bind(cmd, frameIndex, slot);
+                        lastSlot = slot;
+                    }
+                    _renderer.DrawInstance(cmd, ego * vp, pm);
+                    continue;
+                }
+
+                if (!TryComputeModelEgo(out float4x4 model, s, cam)) continue;
+                if (!InRange(model)) continue;
 
                 if (slot != lastSlot)
                 {
@@ -1051,7 +1412,9 @@ internal static unsafe class McWorldScreen
         {
             Part? part = s.FromPart
                 ? FindPartByInstanceId(veh, s.PartInstanceId)
-                : (string.IsNullOrEmpty(s.PartId) ? FirstRootPart(veh) : FindPartByName(veh, s.PartId));
+                : (s.AnchorInstanceId == 0
+                    ? FirstRootPart(veh)
+                    : FindPartByInstanceId(veh, s.AnchorInstanceId));
             if (part is null) return false;
 
             // Rotation and position separately — MatrixAsmb2Ego bakes in the
@@ -1082,10 +1445,16 @@ internal static unsafe class McWorldScreen
         return true;
     }
 
+    /// InstanceId is unique across parts AND subparts, so one scan covers both.
     private static Part? FindPartByInstanceId(Vehicle veh, uint instanceId)
     {
+        if (instanceId == 0) return null;
         foreach (Part p in veh.Parts.Parts)
+        {
             if (p.InstanceId == instanceId) return p;
+            foreach (Part sub in p.SubParts)
+                if (sub.InstanceId == instanceId) return sub;
+        }
         return null;
     }
 
@@ -1093,18 +1462,6 @@ internal static unsafe class McWorldScreen
     {
         foreach (Part p in veh.Parts.Parts)
             if (!p.IsSubPart) return p;
-        return null;
-    }
-
-    private static Part? FindPartByName(Vehicle veh, string id)
-    {
-        if (string.IsNullOrEmpty(id)) return null;
-        foreach (Part p in veh.Parts.Parts)
-        {
-            if (p.Id == id) return p;
-            foreach (Part sub in p.SubParts)
-                if (sub.Id == id) return sub;
-        }
         return null;
     }
 
@@ -1121,8 +1478,7 @@ internal static unsafe class McWorldScreen
         return changed;
     }
 
-    /// Unclamped above: DragFloat with min == max disables ImGui's clamp, and
-    /// we enforce only the lower bound.
+    /// Unclamped above: DragFloat with min == max disables ImGui's clamp.
     private static bool NumberInputFree(string label, ref float value, float min,
                                         float baseSpeed, string fmt = "%.3f")
     {
@@ -1138,7 +1494,7 @@ internal static unsafe class McWorldScreen
     {
         if (!SettingsOpen) return;
 
-        ImGui.SetNextWindowSize(new float2(460, 900), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowSize(new float2(460, 960), ImGuiCond.FirstUseEver);
         if (!ImGui.Begin((ImString)"Screen Spawner", ref SettingsOpen, ImGuiWindowFlags.None))
         { ImGui.End(); return; }
 
@@ -1152,13 +1508,20 @@ internal static unsafe class McWorldScreen
             RequestDisplay?.Invoke(McDisplayMode.Window);
 
         // ---- shared game output -------------------------------------------
-        // Above the per-screen section so it still renders when there are no
-        // screens (that branch ends the window early).
         ImGui.SeparatorText((ImString)"Game output");
+
+        bool playing = McDebug.Texture;
+        if (ImGui.Button((ImString)(playing ? "Stop" : "Play")))
+        {
+            if (playing) McDebug.Texture = false;
+            else RequestPlay?.Invoke();
+        }
+        ImGui.SameLine();
+        ImGui.Text((ImString)(playing ? "running" : "stopped"));
 
         if (Game is not { } game)
         {
-            ImGui.Text((ImString)"no session - press Play on a screen");
+            ImGui.Text((ImString)"no session");
         }
         else
         {
@@ -1202,12 +1565,13 @@ internal static unsafe class McWorldScreen
         }
 
         // ---- active screens ------------------------------------------------
-        // Stable ### id: the count changes, and the header is non-interactive.
         ImGui.SeparatorText((ImString)$"Active screens ({Instances.Count})###activescreens");
 
         bool follow = McMonitorPart.FollowParts;
-        if (ImGui.Checkbox((ImString)"Screens follow monitor parts", ref follow))
+        if (ImGui.Checkbox((ImString)"Monitor parts", ref follow))
             McMonitorPart.FollowParts = follow;
+        ImGui.TextWrapped((ImString)"Part screens draw their own mesh, unlit. " +
+                                    $"{_partMeshes.Count} mesh buffer(s) cached.");
 
         Vehicle? host = Program.ControlledVehicle;
         bool canAdd = host is not null and not KittenEva;
@@ -1225,6 +1589,8 @@ internal static unsafe class McWorldScreen
         {
             var copy = src.Clone();
             copy.FromPart = false;
+            copy.HitOnly = false;
+            copy.PartScreenMesh = null;
             copy.PartInstanceId = 0;
             Instances.Insert(SelectedIndex + 1, copy);
             SelectedIndex++;
@@ -1236,28 +1602,33 @@ internal static unsafe class McWorldScreen
                 ? "EVA: monitors cannot be placed on a suit"
                 : "no controlled vehicle"));
 
-        // One row per screen: select on the left, delete on the right.
         int deleteAt = -1;
-        float deleteCol = MathF.Max(200f, ImGui.GetWindowWidth() - 80f);
+        float deleteCol = MathF.Max(220f, ImGui.GetWindowWidth() - 80f);
         for (int i = 0; i < Instances.Count; i++)
         {
             var s = Instances[i];
             ImGui.PushID(s.Id);
 
-            string label = s.FromPart ? $"{s.Name} [part]" : s.Name;
+            string label = s.HitOnly ? $"{s.Name} [part]" : s.Name;
             if (s.HostVehicle is { } hv) label += $" @ {hv.Id}";
-            if (s.CurvatureDeg > 0) label += s.Convex ? " ~cvx" : " ~ccv";
+            if (!s.HitOnly && s.CurvatureDeg > 0)
+            {
+                string ax = s.Bend switch
+                {
+                    BendAxis.X => "X",
+                    BendAxis.Both => "XY",
+                    _ => "Y",
+                };
+                label += $" ~{ax}{(s.Convex ? " cvx" : " ccv")}";
+            }
             if (!s.Enabled) label += " (off)";
             if (s.Hovered) label += " *";
 
-            // Text-width rect so the selectable doesn't swallow the Delete
-            // button's area; allow-overlap lets the later button win anyway.
             float2? labelSize = new float2(ImGui.CalcTextSize((ImString)label).X, 0f);
             ImGui.SetNextItemAllowOverlap();
             if (ImGui.Selectable((ImString)label, i == SelectedIndex, size: labelSize))
                 SelectedIndex = i;
 
-            // Part-driven screens are deleted by deleting the part.
             if (!s.FromPart)
             {
                 ImGui.SameLine(deleteCol);
@@ -1284,8 +1655,23 @@ internal static unsafe class McWorldScreen
         }
 
         // ---- selected screen ------------------------------------------------
-        // Stable ### id: the distance readout changes every frame.
         ImGui.SeparatorText((ImString)$"Editing: {sel.Name}  ({sel.DistanceM:F0} m)###editing");
+
+        if (sel.HitOnly)
+        {
+            ImGui.TextWrapped((ImString)"Monitor part. Geometry, size and placement come " +
+                                        "from the part; interaction and the light live here.");
+            ImGui.Text((ImString)$"mesh: {sel.PartScreenMesh?.Id ?? "(unresolved)"}");
+            ImGui.Text((ImString)$"hovered: {sel.Hovered}   uv: ({sel.U:F3}, {sel.V:F3})");
+            ImGui.Text((ImString)$"cache: {McMonitorPart.HitStatus}");
+
+            float pli = sel.LightIntensity;
+            if (NumberInputFree("Light intensity", ref pli, 0f, 0.02f, "%.2f"))
+                sel.LightIntensity = pli;
+
+            ImGui.End();
+            return;
+        }
 
         bool en = sel.Enabled;
         if (ImGui.Checkbox((ImString)"Enabled", ref en)) sel.Enabled = en;
@@ -1307,29 +1693,80 @@ internal static unsafe class McWorldScreen
                 if (hv is null || hv.IsDisposed) ImGui.Text((ImString)"no host vehicle");
                 else
                 {
-                    Part? auto = FirstRootPart(hv);
-                    string preview = string.IsNullOrEmpty(sel.PartId)
-                        ? (auto is null ? "(auto - no part)" : $"(auto) {auto.Id}")
-                        : sel.PartId;
+                    Part? anchored = sel.AnchorInstanceId == 0
+                        ? FirstRootPart(hv)
+                        : FindPartByInstanceId(hv, sel.AnchorInstanceId);
+
+                    string preview = sel.AnchorInstanceId == 0
+                        ? (anchored is null ? "(auto - no part)" : $"(auto) {PartLabel(anchored)}")
+                        : (anchored is null ? "(missing part)" : PartLabel(anchored));
 
                     if (ImGui.BeginCombo((ImString)"Anchor part", (ImString)preview))
                     {
-                        if (ImGui.Selectable((ImString)"(auto - first part)",
-                                string.IsNullOrEmpty(sel.PartId)))
-                            sel.PartId = "";
+                        if (ImGui.Selectable((ImString)"(auto - first part)", sel.AnchorInstanceId == 0))
+                            sel.AnchorInstanceId = 0;
 
                         foreach (Part p in hv.Parts.Parts)
                         {
-                            if (ImGui.Selectable((ImString)p.Id, sel.PartId == p.Id)) sel.PartId = p.Id;
-                            if (!HideSubParts)
-                                foreach (Part sub in p.SubParts)
-                                    if (ImGui.Selectable((ImString)$"  {sub.Id}", sel.PartId == sub.Id))
-                                        sel.PartId = sub.Id;
+                            ImGui.PushID((int)p.InstanceId);
+                            if (ImGui.Selectable((ImString)PartLabel(p), sel.AnchorInstanceId == p.InstanceId))
+                                sel.AnchorInstanceId = p.InstanceId;
+                            ImGui.PopID();
+
+                            if (HideSubParts) continue;
+                            foreach (Part sub in p.SubParts)
+                            {
+                                ImGui.PushID((int)sub.InstanceId);
+                                if (ImGui.Selectable((ImString)$"  {PartLabel(sub)}",
+                                        sel.AnchorInstanceId == sub.InstanceId))
+                                    sel.AnchorInstanceId = sub.InstanceId;
+                                ImGui.PopID();
+                            }
                         }
                         ImGui.EndCombo();
                     }
                 }
             }
+        }
+
+        // ---- IVA presets ---------------------------------------------------
+        CollectMk1Pods(sel.HostVehicle);
+        if (_pods.Count > 0)
+        {
+            ImGui.SeparatorText((ImString)"IVA screen presets");
+
+            int podIdx = ResolvePodIndex(sel);
+            Part pod = _pods[podIdx];
+
+            if (_pods.Count > 1)
+            {
+                if (ImGui.BeginCombo((ImString)"Target pod", (ImString)PartLabel(pod)))
+                {
+                    for (int i = 0; i < _pods.Count; i++)
+                    {
+                        ImGui.PushID(i);
+                        if (ImGui.Selectable((ImString)PartLabel(_pods[i]), i == podIdx))
+                            sel.IvaPodInstanceId = _pods[i].InstanceId;
+                        ImGui.PopID();
+                    }
+                    ImGui.EndCombo();
+                }
+                ImGui.Text((ImString)$"{_pods.Count} Mk1 pods on this vessel");
+            }
+            else
+            {
+                ImGui.Text((ImString)$"pod: {PartLabel(pod)}");
+            }
+
+            if (ImGui.Button((ImString)"left")) ApplyIva(sel, pod, IvaLeft);
+            ImGui.SameLine();
+            if (ImGui.Button((ImString)"right")) ApplyIva(sel, pod, IvaRight);
+            ImGui.SameLine();
+            if (ImGui.Button((ImString)"center")) ApplyIva(sel, pod, IvaCenter);
+
+            // No SameLine: this one starts a new row.
+            if (ImGui.Button((ImString)"center ultra wide curved"))
+                ApplyIva(sel, pod, IvaCenterUltraWideCurved);
         }
 
         float w = sel.WidthMeters, h = sel.HeightMeters;
@@ -1349,17 +1786,47 @@ internal static unsafe class McWorldScreen
         // ---- curvature ------------------------------------------------------
         ImGui.SeparatorText((ImString)"Curvature");
 
+        if (ImGui.RadioButton((ImString)"Y axis", sel.Bend == BendAxis.Y))
+            sel.Bend = BendAxis.Y;
+        ImGui.SameLine();
+        if (ImGui.RadioButton((ImString)"X axis", sel.Bend == BendAxis.X))
+            sel.Bend = BendAxis.X;
+        ImGui.SameLine();
+        if (ImGui.RadioButton((ImString)"Both", sel.Bend == BendAxis.Both))
+        {
+            sel.Bend = BendAxis.Both;
+            if (sel.CurvatureDeg > MaxArcBoth) sel.CurvatureDeg = MaxArcBoth;
+        }
+
+        ImGui.Text((ImString)(sel.Bend switch
+        {
+            BendAxis.X => "bends across the height",
+            BendAxis.Both => "dome - bends across both",
+            _ => "bends across the width",
+        }));
+
+        int maxArc = MaxArcFor(sel.Bend);
         float cd = sel.CurvatureDeg;
-        if (NumberInput("Arc (deg)", ref cd, 0f, 180f, 0.5f, "%.0f"))
-            sel.CurvatureDeg = Math.Clamp((int)MathF.Round(cd), 0, 180);
+        if (NumberInput("Arc (deg)", ref cd, 0f, maxArc, 0.5f, "%.0f"))
+            sel.CurvatureDeg = Math.Clamp((int)MathF.Round(cd), 0, maxArc);
 
         bool cvx = sel.Convex;
         if (ImGui.Checkbox((ImString)"Convex (centre toward you)", ref cvx)) sel.Convex = cvx;
 
         if (sel.CurvatureDeg > 0)
         {
-            float chord = ChordFraction(sel.CurvatureDeg) * sel.WidthMeters;
-            ImGui.Text((ImString)$"chord {chord:F2} m  (arc {sel.WidthMeters:F2} m)");
+            float f = ChordFraction(sel.CurvatureDeg);
+            float cw = sel.Bend == BendAxis.X ? sel.WidthMeters : f * sel.WidthMeters;
+            float ch = sel.Bend == BendAxis.Y ? sel.HeightMeters : f * sel.HeightMeters;
+            ImGui.Text((ImString)$"chord {cw:F2} x {ch:F2} m");
+            ImGui.Text((ImString)(sel.Bend switch
+            {
+                BendAxis.X => $"arc height {sel.HeightMeters:F2} m",
+                BendAxis.Both => $"arc {sel.WidthMeters:F2} x {sel.HeightMeters:F2} m",
+                _ => $"arc width {sel.WidthMeters:F2} m",
+            }));
+            if (sel.Bend == BendAxis.Both)
+                ImGui.Text((ImString)$"capped at {MaxArcBoth} deg - past that the dome folds");
         }
         else
         {
@@ -1377,7 +1844,8 @@ internal static unsafe class McWorldScreen
             sel.OffsetX = 0f; sel.OffsetY = 3f; sel.OffsetZ = 0f;
             sel.RotXDeg = sel.RotYDeg = sel.RotZDeg = 0f;
             sel.WidthMeters = 2f; sel.HeightMeters = 1.125f;
-            sel.CurvatureDeg = 0; sel.Convex = false;
+            sel.CurvatureDeg = 0; sel.Convex = false; sel.Bend = BendAxis.Y;
+            sel.LightIntensity = 0.25f;
         }
 
         // ---- global ---------------------------------------------------------
@@ -1393,7 +1861,6 @@ internal static unsafe class McWorldScreen
         if (NumberInput("Render cutoff (m)", ref cutoff, 10f, 100000f, 5f, "%.0f"))
             MaxRenderDistanceM = cutoff;
 
-        // Fixed speed of its own so it stays usable at any setting.
         float sens = InputSensitivity;
         ImGui.SetNextItemWidth(180f);
         if (ImGui.DragFloat((ImString)"slider sensitivity", ref sens, 0.01f, 0.01f, 10.0f,
@@ -1582,7 +2049,7 @@ internal static unsafe class McWorldScreen
         }
 
         /// Pipeline / descriptors / viewport only. Vertex buffers are per-instance
-        /// because curvature varies, so they're bound in DrawInstance.
+        /// because curvature and part geometry vary.
         public void Bind(CommandBuffer cmd, int frameIndex, int slot)
         {
             var set = _sets[slot * _frames + frameIndex];

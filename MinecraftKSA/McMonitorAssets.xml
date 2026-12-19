@@ -1,51 +1,122 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Assets>
+	<!-- Accessory: no RootPartWhitelist (can't be a root part), no
+       FaceSnapTargetWhitelist (nothing should snap onto a screen). -->
 	<EditorTagDef Id="Minecraft" />
+
+	<MeshAtlas Id="McMonitor_MeshAtlas" Path="Meshes/McMonitor.glb" />
+
+	<!-- The no-signal card, drawn by the engine through the screen material.
+       Visible in the editor; in flight McWorldScreen draws its unlit quad
+       2 mm in front of it. -->
+	<Texture Id="McScreenPlaceholder" Path="Textures/McScreenPlaceholder.png" Category="Vessel" />
+
+	<!-- 1x1 black PNG. Unreferenced while the picture sits in Diffuse; kept so
+       the self-lit variant below is a two-line swap. -->
+	<Texture Id="McBlack" Path="Textures/McBlack.png" Category="Vessel" />
+
+	<!-- Diffuse / Normal / AoRoughMetal are dereferenced unguarded in
+       PartModelDynamic.WriteInstancesToGpu, so all three are mandatory.
+       DefaultAlbedo / DefaultNormalMap / DefaultPbrMap are Core assets. -->
+	<PbrMaterial Id="McMonitorHousingMaterial">
+		<Diffuse Ref="DefaultAlbedo" />
+		<Normal Ref="DefaultNormalMap" />
+		<AoRoughMetal Ref="DefaultPbrMap" />
+	</PbrMaterial>
+
+	<!-- Picture in Diffuse: confirmed visible. Lit like paint, which is right
+       for a no-signal card. The self-lit variant rendered black on this
+       shader; if you revisit it, swap to:
+         <Diffuse Ref="McBlack" />
+         <Emissive Ref="McScreenPlaceholder" /> -->
+	<PbrMaterial Id="McMonitorScreenMaterial">
+		<Diffuse Ref="McScreenPlaceholder" />
+		<Normal Ref="DefaultNormalMap" />
+		<AoRoughMetal Ref="DefaultPbrMap" />
+	</PbrMaterial>
+
+	<SubPart Id="McMonitor_Housing">
+		<Components>
+			<PartModelDynamic Key="McMonitor_Housing_Model">
+				<Mesh Ref="MonitorHousing" />
+				<Material Ref="McMonitorHousingMaterial" />
+			</PartModelDynamic>
+			<MeshView>
+				<Mesh Ref="MonitorHousing_Vm" />
+			</MeshView>
+		</Components>
+	</SubPart>
+
+	<SubPart Id="McMonitor_Screen">
+		<Components>
+			<!-- Engine-drawn no-signal card. RenderEditor calls
+           PartModelRenderer.ColorData.WriteCommands, so this is what shows
+           while placing parts. -->
+			<PartModelDynamic Key="McMonitor_Screen_Model">
+				<Mesh Ref="Screen" />
+				<Material Ref="McMonitorScreenMaterial" />
+			</PartModelDynamic>
+			<!-- Required for interaction AND for our own draw buffer:
+           RayCastEgoSubPart bails on an empty MeshViewModule span, and it's
+           checked per-subpart — the housing's VM doesn't cover this one.
+           A quad has nothing to simplify, so the render mesh doubles as the
+           pick mesh. -->
+			<MeshView>
+				<Mesh Ref="Screen" />
+			</MeshView>
+		</Components>
+	</SubPart>
 
 	<Part Id="McMonitor" DisplayName="Minecraft Monitor">
 		<EditorTags>
 			<EditorTag Ref="Minecraft" />
 		</EditorTags>
 
-		<!-- STUB housing: Core's structural half-cylinder, which already carries
-         its own PartModelDynamic + MeshView. Oversized for a monitor; replace
-         with your own GLB-backed SubPart once authored. -->
+		<!-- Orientation and placement are baked into the GLB in Blender, so no
+         Transform offsets or rotations are needed here. -->
 		<SubParts>
-			<SubPart Key="Housing" Ref="CoreFuelTankA_Subpart_StructureMP1WHalfHA" />
+			<SubPart Key="Housing" Ref="McMonitor_Housing" />
+			<SubPart Key="Screen"  Ref="McMonitor_Screen" />
 		</SubParts>
 
 		<Connectors>
 			<Connector Key="SurfaceMount">
-				<Transform>
-					<Position Z="-0.02" />
-					<Rotation Y="1.5708" />
-				</Transform>
 				<Flags>ToSurface</Flags>
 			</Connector>
 		</Connectors>
 
 		<Components>
+			<!-- Box takes FULL side lengths, not half-extents. Unchanged by the
+           mass override — physics volume is separate from mass. -->
 			<Collider Key="Collider1">
 				<Colliders>
 					<Box Key="BoxCollider1">
 						<LocationAsmb X="0" Y="0" Z="0" />
 						<Collider2Asmb X="0" Y="0" Z="0" />
-						<LengthX M="0.64" />
-						<LengthY M="0.36" />
-						<LengthZ M="0.04" />
+						<LengthX M="0.5" />
+						<LengthY M="2.0" />
+						<LengthZ M="3.0" />
 					</Box>
 				</Colliders>
 			</Collider>
 		</Components>
 
-		<!-- Sibling of Components, NOT inside it. No Key: masses aren't keyed
-         templates and aren't checked by ThrowOnDuplicateModuleIdentities. -->
+		<!-- Sibling of Components, NOT inside it. Mass is mandatory:
+         AsmbVolumetricMassTemplate.OnDataLoad throws if Material, Density
+         and Mass are ALL absent -> LoadFailed -> IsHidden -> the part
+         vanishes from the palette.
+
+         50 kg override. The attribute is Kg (mixed case), and Material is
+         deliberately omitted because it wins over Mass in GetMassFromVolume.
+         The cuboid still defines the inertia tensor SHAPE and centroid;
+         GetMassPropertiesPaf scales MassSpecificPmi by this mass, so you get
+         a 0.5 x 2.0 x 3.0 box's inertia at 50 kg. -->
 		<InertMasses>
 			<SolidCuboidMass>
-				<LengthX M="0.64" />
-				<LengthY M="0.36" />
-				<LengthZ M="0.04" />
-				<Material Ref="Aluminum.2014" Phase="Solid" />
+				<LengthX M="0.5" />
+				<LengthY M="2.0" />
+				<LengthZ M="3.0" />
+				<Mass Kg="50" />
 			</SolidCuboidMass>
 		</InertMasses>
 	</Part>

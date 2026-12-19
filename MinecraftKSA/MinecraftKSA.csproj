@@ -20,6 +20,10 @@
 	</PropertyGroup>
 	<PropertyGroup>
 		<McNativeDir>$(SolutionDir)minecraft\</McNativeDir>
+		<!-- One level up from the project directory, i.e. the repo root.
+	     Derived from MSBuildProjectDirectory rather than SolutionDir so it
+	     resolves identically under `dotnet build` and Visual Studio. -->
+		<McPartsDir Condition="'$(McPartsDir)' == ''">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)\..\parts'))\</McPartsDir>
 	</PropertyGroup>
 	<ItemGroup>
 		<None Include="$(McNativeDir)**\*"
@@ -27,9 +31,23 @@
 			  CopyToOutputDirectory="PreserveNewest"
 			  Visible="false" />
 	</ItemGroup>
+	<!-- parts\ holds the binary assets: Meshes\, Textures\. Same flattening as
+     minecraft, so parts\Meshes\X.glb -> output\Meshes\X.glb, which is what
+     the asset XML's Path attributes expect. -->
+	<ItemGroup>
+		<None Include="$(McPartsDir)**\*"
+			  Link="%(RecursiveDir)%(Filename)%(Extension)"
+			  CopyToOutputDirectory="PreserveNewest"
+			  Visible="false" />
+	</ItemGroup>
 	<Target Name="CheckMinecraftPayload" BeforeTargets="Build">
 		<Warning Condition="!Exists('$(McNativeDir)mcclassic.dll')"
 				 Text="mcclassic.dll not found in '$(McNativeDir)'. The C project output needs to be available here." />
+	</Target>
+	<Target Name="CheckModParts" BeforeTargets="Build">
+		<Message Importance="high" Text="MinecraftKSA parts dir: $(McPartsDir)" />
+		<Warning Condition="!Exists('$(McPartsDir)')"
+				 Text="Parts folder '$(McPartsDir)' not found - the monitor meshes and textures will not be copied." />
 	</Target>
 	<ItemGroup>
 		<PackageReference Include="StarMap.API" Version="0.5.4" />
@@ -44,12 +62,7 @@
 	</ItemGroup>
 	<ItemGroup>
 		<None Include="mod.toml" Condition="Exists('mod.toml')" CopyToOutputDirectory="PreserveNewest" />
+		<!-- Lives beside the csproj, not in parts\. -->
 		<None Include="McMonitorAssets.xml" Condition="Exists('McMonitorAssets.xml')" CopyToOutputDirectory="PreserveNewest" />
 	</ItemGroup>
-	<!-- The Exists condition above silently skips a missing/misnamed file, and a
-     missing asset XML means the part never registers. Make that loud. -->
-	<Target Name="CheckModAssets" BeforeTargets="Build">
-		<Warning Condition="!Exists('McMonitorAssets.xml')"
-				 Text="McMonitorAssets.xml not found in the project directory - the Minecraft Monitor part will not load." />
-	</Target>
 </Project>

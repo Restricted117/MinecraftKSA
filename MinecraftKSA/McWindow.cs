@@ -124,9 +124,8 @@ internal sealed class McWindow : IDisposable
             // Stay in the current display mode; in World the green plate returns.
         }
 
-        // Audio only while actually playing through a surface: a screen must
+        // Audio only while actually playing through a surface: a surface must
         // own the mouse AND Minecraft must be grabbed (not sitting in a menu).
-        // Distance is not a factor.
         bool surfaceCaptured = _captured || McWorldScreen.Captured;
         bool wantAudio = McDebug.Texture && _game.Ready && !_game.Quit
                       && surfaceCaptured && _game.GameGrabbed;
@@ -139,7 +138,7 @@ internal sealed class McWindow : IDisposable
         }
 
         // World mode: no ImGui window at all, but keep the texture alive and
-        // hand the view to the world panels every frame.
+        // hand the view to the world panels and the monitor parts.
         if (WorldMode)
         {
             Disengage();
@@ -210,6 +209,7 @@ internal sealed class McWindow : IDisposable
         _lastGameGrab = gameGrab;
 
         // --- fps / look / status -------------------------------------------
+        // Resolution lives in the Screen Spawner window, not here.
         int fps = _game.TargetFps;
         ImGui.SetNextItemWidth(150f);
         if (ImGui.SliderInt((ImString)"FPS Limit", ref fps,
@@ -230,8 +230,6 @@ internal sealed class McWindow : IDisposable
                             : "click view to capture"));
 
         // --- fixed-resolution letterboxed view -----------------------------
-        // Resolution itself is set from the Screen Spawner window; this view
-        // just displays whatever the game thread is currently rendering.
         var frame = _game.TakeLatest();
         if (frame is not null) { _viewW = frame.W; _viewH = frame.H; }
 
@@ -248,7 +246,13 @@ internal sealed class McWindow : IDisposable
         if (McDebug.Texture)
         {
             _tex ??= new McTexture();
-            if (frame is not null) _tex.Upload(frame.Pixels, frame.W, frame.H);
+            if (frame is not null)
+            {
+                // Bottom-up for ImGui and the world quad; the part gets its own
+                // top-down copy so its glTF UVs match the placeholder's.
+                _tex.Upload(frame.Pixels, frame.W, frame.H);
+                McMonitorPart.PublishFrame(frame.Pixels, frame.W, frame.H);
+            }
         }
 
         _justEngaged = false;
@@ -304,7 +308,7 @@ internal sealed class McWindow : IDisposable
     }
 
     /// World mode: drain frames and keep the GPU texture alive with no window.
-    /// Also feeds the lighting sampler with the pixels we already have.
+    /// Feeds the lighting sampler, the world quad, and the monitor parts.
     private void PumpWorld()
     {
         if (!_game.Ready) { McWorldScreen.ClearTexture(); return; }
@@ -314,6 +318,7 @@ internal sealed class McWindow : IDisposable
 
         if (!McDebug.Texture)
         {
+            McMonitorPart.RestoreTexture();   // before the view it points at goes away
             if (_tex is not null) { _tex.Dispose(); _tex = null; }
             McWorldScreen.ClearTexture();
             return;
@@ -322,8 +327,12 @@ internal sealed class McWindow : IDisposable
         _tex ??= new McTexture();
         if (frame is not null) _tex.Upload(frame.Pixels, frame.W, frame.H);
 
-        if (_tex.Valid) McWorldScreen.Publish(_tex.View, _tex.Width, _tex.Height, frame?.Pixels);
+        if (_tex.Valid)
+            McWorldScreen.Publish(_tex.View, _tex.Width, _tex.Height, frame?.Pixels);
         else McWorldScreen.ClearTexture();
+
+        if (frame is not null)
+            McMonitorPart.PublishFrame(frame.Pixels, frame.W, frame.H);
     }
 
     /// Menu-mode cursor/clicks and keyboard. While captured, look/buttons/wheel
@@ -444,7 +453,8 @@ internal sealed class McWindow : IDisposable
     private void StopPlayback()
     {
         Disengage();
-        McWorldScreen.ClearTexture();   // before the view it points at goes away
+        McMonitorPart.RestoreTexture();   // before any view it points at goes away
+        McWorldScreen.ClearTexture();
         if (_tex is not null)
         {
             if (!McDebug.ShuttingDown) _tex.Dispose();

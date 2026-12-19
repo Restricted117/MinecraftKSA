@@ -41,8 +41,7 @@ public sealed class MinecraftKsaMod
         McLog.Line($"mod dir: {_modDir}");
 
         // NOT gated on LoggingEnabled. A crash with logging off previously
-        // produced no stack at all, which is why the vehicle-switch crash
-        // left nothing in the log.
+        // produced no stack at all.
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
             McLog.Error("UnhandledException",
@@ -111,8 +110,7 @@ public sealed class MinecraftKsaMod
         McWorldScreen.Install();
     }
 
-    /// A world plate's Play button lands here. Starts a fresh session if the
-    /// previous one quit, then turns the live texture on.
+    /// A world plate's Play button, or the Screen Spawner's Play button.
     private void PlayMinecraft()
     {
         try
@@ -125,7 +123,7 @@ public sealed class MinecraftKsaMod
     }
 
     /// Exclusive display switch, driven from the Screen Spawner radios. World
-    /// mode starts stopped so the green plates with their Play buttons show.
+    /// mode starts stopped so the plates / no-signal cards are what you see.
     internal void SetDisplay(McDisplayMode mode)
     {
         try
@@ -157,6 +155,11 @@ public sealed class MinecraftKsaMod
         McWorldScreen.ClearTexture();
         _window?.Dispose(); _window = null;
         _game?.Dispose(); _game = null;
+
+        // After the window is gone: point the part's bindless slot back at the
+        // placeholder, release the flipped texture, and forget the handle so a
+        // reloaded asset re-resolves.
+        McMonitorPart.ResetTexture();
     }
 
     private void EnsureStarted()
@@ -205,10 +208,9 @@ public sealed class MinecraftKsaMod
     [StarMapUnload]
     public void Unload()
     {
-        // FIRST. The abnormal-exit log shows the pipeline cache being saved
-        // (renderer teardown) before two GLFW NotInitialized errors — those
-        // were our two ApplyCursor(false) calls. Everything below now checks
-        // this flag before touching GLFW or the device.
+        // FIRST. Program.Dispose ends with Glfw.Terminate, after destroying
+        // every TextureReference and the renderer. Everything below checks this
+        // flag before touching GLFW or the device.
         McDebug.ShuttingDown = true;
 
         Log("Unload begin");
@@ -224,8 +226,8 @@ public sealed class MinecraftKsaMod
         _scrollPatch?.Dispose();
 
         // Before TeardownSession: the world renderer's descriptor sets still
-        // reference the texture view. Uninstall itself skips device work when
-        // shutting down.
+        // reference the texture view. Uninstall skips device work when shutting
+        // down.
         McWorldScreen.Uninstall();
 
         TeardownSession();
