@@ -24,18 +24,22 @@ namespace MinecraftKSA;
 ///     so variants sharing a mesh share a buffer. Drawn 2 mm proud of the
 ///     engine's placeholder, which is what shows in the editor.
 ///
+/// Split across two hooks. Tick() carries everything that must keep running
+/// with KSA's UI hidden — part sync, mesh builds AND interaction. OnGui()
+/// carries only the settings window, which needs an open ImGui frame.
+///
+/// Interaction can live in the tick because Program.PrepareImGui runs
+/// unconditionally, before the DrawUI gates, so ImGui IO is fed from GLFW even
+/// when no windows are drawn.
+///
 /// Anchoring is by Part.InstanceId, never Part.Id — the latter is the template
 /// id and repeats across instances of the same part.
 ///
 /// Curvature: Y bends across the width, X across the height, Both is a spherical
-/// cap. Generated on the CPU, cached per (degrees, convex, axis). The surface is
-/// unlit so bending needs no normal recomputation. Picking is analytic:
-/// ray-cylinder for Y/X, ray-sphere for Both.
+/// cap. Picking is analytic: ray-cylinder for Y/X, ray-sphere for Both.
 ///
 /// Render: postfix on SuperMeshRenderSystem.RenderTranslucencyPass.
 /// Light:  postfix on Vehicle.OnPreRender — fires per vessel.
-/// Input:  OnFrame, from the mod's OnAfterGui.
-/// Diagnostics live in McMenu.DrawDebugWindow, not here.
 internal static unsafe class McWorldScreen
 {
     public enum AnchorMode { Billboard, Part }
@@ -79,7 +83,19 @@ internal static unsafe class McWorldScreen
         public float RotXDeg = 0.0f;
         public float RotYDeg = 0.0f;
         public float RotZDeg = 0.0f;
+
+        /// Free-screen default. Part proxies override this in
+        /// McMonitorPart.SyncOne.
         public float LightIntensity = 0.25f;
+
+        /// Independent of Enabled: a dark panel can still illuminate, and a lit
+        /// panel can have its light off.
+        public bool LightOn = true;
+
+        /// Whether clicking can lock the mouse into first-person control. When
+        /// false the screen stays interactive — cursor, GUI clicks, keys — but
+        /// never engages capture, and never auto-resumes either.
+        public bool CaptureAllowed = true;
 
         /// Arc angle in degrees. 0 = flat. The bent dimension is the ARC length.
         public int CurvatureDeg = 0;
@@ -112,6 +128,8 @@ internal static unsafe class McWorldScreen
             RotYDeg = RotYDeg,
             RotZDeg = RotZDeg,
             LightIntensity = LightIntensity,
+            LightOn = LightOn,
+            CaptureAllowed = CaptureAllowed,
             CurvatureDeg = CurvatureDeg,
             Convex = Convex,
             Bend = Bend,
@@ -129,6 +147,8 @@ internal static unsafe class McWorldScreen
     {
         if (_captured == s) Release();
         if (_hovered == s) _hovered = null;
+        if (_pendingCapture == s) _pendingCapture = null;
+        if (_resumeOnGrab == s) _resumeOnGrab = null;
     }
 
     // ================= global settings =================
@@ -162,6 +182,11 @@ internal static unsafe class McWorldScreen
     private static bool _pendingInit;
 
     public static bool Captured => _captured is not null;
+
+    /// True while the cursor is over any panel. The mod's input prefixes use
+    /// this so KSA's own PartPicking doesn't consume a click meant for us.
+    public static bool Hovering => _hovered is not null;
+
     public static string Status { get; private set; } = "idle";
 
     /// Read-outs for the debug window.
@@ -199,12 +224,83 @@ internal static unsafe class McWorldScreen
     private static string _lightDebug = "light: idle";
     private static float2 _rayNdc;
 
+    /// True while we are actually forwarding input to the game.
+    private static bool _forwarding;
+
+    /// Physical Escape state, so it can be forwarded on edges only. ImGui's
+    /// IsKeyPressed defaults to repeat = true, and Escape is a toggle in
+    /// Minecraft — repeating it flaps the pause menu while it's held.
+    private static bool _escDown;
+
+    /// Armed by a Play-plate click, consumed once the game is actually grabbed.
+    /// Engaging immediately doesn't work: Playing is still false (no frame
+    /// uploaded yet) and the !Playing branch calls Release() every frame.
+    private static Screen? _pendingCapture;
+    private static int _pendingCaptureFrames;
+
+    /// Counted only while Playing, so level generation doesn't eat it. Covers
+    /// the case where the game opens in a menu instead of grabbed.
+    private const int PendingCaptureWindow = 180;
+
+    /// Panel to re-capture when the game re-grabs — set when a release was
+    /// caused by the pause menu opening, so Return to Game / Esc-again puts you
+    /// back where you were. No frame budget: browsing options can take a while.
+    private static Screen? _resumeOnGrab;
+
     private static McTexture? _plateNormal, _plateHover;
 
     private const string HarmonyId = "MinecraftKSA.WorldScreen";
     private static Harmony? _harmony;
     private static ScreenRenderer? _renderer;
     private static bool _subscribed;
+
+    // ================= input state reconciliation =================
+
+    /// Minecraft keeps its own key-down and button-down state. We stop
+    /// forwarding on uncapture / hover loss, so anything held at that moment
+    /// would never get its release and would stay down until physically
+    /// pressed again. Releases for keys that aren't down are harmless no-ops.
+    private static void ClearAllInput()
+    {
+        if (McDebug.ShuttingDown) return;
+        if (Game is not { } g || g.Quit) return;
+
+        foreach (var (_, glfwKey) in McKeyMap.Pairs)
+            g.Enqueue(new McInput(McInput.Key, glfwKey, McNative.GLFW_RELEASE));
+        for (int b = 0; b < 3; b++)
+            g.Enqueue(new McInput(McInput.Button, b, McNative.GLFW_RELEASE));
+    }
+
+    /// Clear, then re-send every key that is physically down right now.
+    /// Clearing alone on capture would break a held key: we'd send its release
+    /// and ImGui.IsKeyPressed would never re-fire, so it would stay up until
+    /// re-pressed.
+    ///
+    /// Escape is deliberately excluded. It's a toggle in Minecraft, and the
+    /// keypress that closed the pause menu is usually still held when the
+    /// resume fires — replaying it immediately re-opened the menu.
+    /// Mouse buttons are excluded too: the engaging click enqueues its own.
+    private static void ResyncInput()
+    {
+        ClearAllInput();
+        if (McDebug.ShuttingDown) return;
+        if (Game is not { } g || g.Quit) return;
+
+        foreach (var (imKey, glfwKey) in McKeyMap.Pairs)
+        {
+            if (imKey == ImGuiKey.Escape) continue;
+            if (ImGui.IsKeyDown(imKey))
+                g.Enqueue(new McInput(McInput.Key, glfwKey, McNative.GLFW_PRESS));
+        }
+    }
+
+    /// Idempotent: only fires on the forwarding -> not-forwarding transition.
+    private static void StopForwarding()
+    {
+        if (!_forwarding) return;
+        _forwarding = false;
+        ClearAllInput();
+    }
 
     // ================= host validity =================
 
@@ -223,6 +319,21 @@ internal static unsafe class McWorldScreen
     /// Disambiguates instances of the same template. KSA's own part menus use
     /// the same DisplayName + InstanceId pairing.
     private static string PartLabel(Part p) => $"{p.DisplayName} #{p.InstanceId}";
+
+    /// io.WantCaptureMouse is unusable as our own gate: we force it true via
+    /// SetNextFrameWantCaptureMouse, ImGui consumes that in NewFrame and resets
+    /// it, so it reads true on exactly the following frame. Gating on it made
+    /// every other frame dead — dropping presses AND releases, which is why
+    /// buttons needed two or three clicks. Test real UI state instead.
+    ///
+    /// With KSA's UI hidden nothing can own the mouse, and we're running after
+    /// ImGui.Render() has closed the frame, so skip the hover query entirely.
+    private static bool UiOwnsMouse()
+    {
+        if (!Program.DrawUI) return false;
+        return ImGui.IsWindowHovered(ImGuiHoveredFlags.AnyWindow | ImGuiHoveredFlags.ChildWindows)
+               || ImGui.IsAnyItemActive();
+    }
 
     // ================= IVA screen presets =================
 
@@ -447,7 +558,6 @@ internal static unsafe class McWorldScreen
         };
     }
 
-    /// Called from OnFrame so buffers exist before the render postfix runs.
     private static void EnsureMeshes()
     {
         Renderer? r = null;
@@ -463,12 +573,14 @@ internal static unsafe class McWorldScreen
 
     /// Part screen geometry, expanded to a non-indexed triangle list with V
     /// flipped: glTF UVs are v=0 at the image top, our textures are bottom-up.
+    /// NOT gated on Enabled — the light frame needs the cache even when the
+    /// screen is off.
     private static void EnsurePartMeshes()
     {
         Renderer? r = null;
         foreach (var s in Instances)
         {
-            if (!s.HitOnly || !s.Enabled) continue;
+            if (!s.HitOnly) continue;
             if (!McMonitorPart.EnsureMeshCache(s)) continue;
 
             MeshReference? mesh = s.PartScreenMesh;
@@ -486,7 +598,7 @@ internal static unsafe class McWorldScreen
             }
 
             r ??= Program.GetRenderer();
-            _partMeshes[mesh] = new CurvedMesh
+            _partMeshes[mesh!] = new CurvedMesh
             {
                 Pos = CreateBuffer(r, "McWorldScreen partPos", pos),
                 Uv = CreateBuffer(r, "McWorldScreen partUv", uv),
@@ -597,6 +709,11 @@ internal static unsafe class McWorldScreen
         _partMeshes.Clear();
         McMonitorPart.ClearGeometry();
         _pods.Clear();
+        _pendingCapture = null;
+        _resumeOnGrab = null;
+        _escDown = false;
+        _noSignalValid = false;
+        _noSignalTried = false;
         _renderer = null;
         _plateNormal = null;
         _plateHover = null;
@@ -657,6 +774,10 @@ internal static unsafe class McWorldScreen
     private static float3 _plateAvg;
     private static bool _plateAvgValid;
 
+    private static float3 _noSignalAvg;
+    private static bool _noSignalValid;
+    private static bool _noSignalTried;
+
     private static ushort[] BuildSrgbLut()
     {
         var t = new ushort[256];
@@ -713,6 +834,30 @@ internal static unsafe class McWorldScreen
         return _plateAvg;
     }
 
+    /// Average of the no-signal card, computed once and kept for the session.
+    /// TextureAsset has no confirmed decoded-RGBA accessor, so this is a
+    /// hardcoded dark gray typical of a no-signal card. Replace with the exact
+    /// linear RGB average of McScreenPlaceholder.png if you know it.
+    private static float3 NoSignalAverage()
+    {
+        if (_noSignalValid) return _noSignalAvg;
+        if (_noSignalTried) return new float3(0.05f, 0.05f, 0.05f);
+        _noSignalTried = true;
+
+        _noSignalAvg = new float3(0.05f, 0.05f, 0.05f);
+        _noSignalValid = true;
+        McLog.Line($"no-signal average: fallback {_noSignalAvg.X:F3},{_noSignalAvg.Y:F3},{_noSignalAvg.Z:F3}");
+        return _noSignalAvg;
+    }
+
+    private static float3 TintOf(float3 avg)
+    {
+        float peak = MathF.Max(avg.X, MathF.Max(avg.Y, avg.Z));
+        return peak > 1e-5f ? avg / peak : new float3(1f, 1f, 1f);
+    }
+
+    private static float Luminance(float3 c) => 0.2126f * c.X + 0.7152f * c.Y + 0.0722f * c.Z;
+
     private static float3 MeanOf(byte[] rgba, int w, int h, int stride)
     {
         long r = 0, g = 0, b = 0;
@@ -750,19 +895,25 @@ internal static unsafe class McWorldScreen
             if (cam is null) { _lightDebug = "light: no camera"; return; }
 
             bool playing = Playing;
-            if (playing && !_avgValid) return;
-            float3 avg = playing ? _avgLinear : PlateAverage();
-            float lum = 0.2126f * avg.X + 0.7152f * avg.Y + 0.0722f * avg.Z;
-            if (playing && _avgValid && lum < 0.004f) return;
-
-            float peak = MathF.Max(avg.X, MathF.Max(avg.Y, avg.Z));
-            float3 colour = peak > 1e-5f ? avg / peak : new float3(1f, 1f, 1f);
+            float3 liveAvg = playing ? _avgLinear : PlateAverage();
+            float3 offAvg = NoSignalAverage();
+            float3 liveColour = TintOf(liveAvg);
+            float3 offColour = TintOf(offAvg);
+            float liveLum = Luminance(liveAvg);
 
             int emitted = 0;
             foreach (var s in Instances)
             {
-                if (!s.Enabled || s.LightIntensity <= 0f) continue;
+                // Deliberately NOT gated on s.Enabled — the light is its own
+                // switch. Intensity 0 still skips, so a zeroed slider is quiet.
+                if (!s.LightOn || s.LightIntensity <= 0f) continue;
                 if (s.HostVehicle != __instance) continue;
+
+                // A disabled screen shows the no-signal card, so its light
+                // takes that card's average rather than the game's.
+                bool on = s.Enabled;
+                if (on && playing && (!_avgValid || liveLum < 0.004f)) continue;
+                float3 colour = on ? liveColour : offColour;
 
                 // Part proxy: the light frame comes from the real mesh, not a
                 // quad built from WidthMeters/OffsetY.
@@ -787,7 +938,7 @@ internal static unsafe class McWorldScreen
                 if (EmitOne(inViewport, model, colour, s)) emitted++;
             }
             if (emitted > 0)
-                _lightDebug = $"light: {emitted} on '{__instance.Id}', lum={lum:F3}";
+                _lightDebug = $"light: {emitted} on '{__instance.Id}', lum={liveLum:F3}";
         }
         catch (Exception ex)
         {
@@ -846,7 +997,14 @@ internal static unsafe class McWorldScreen
 
     // ================= per-frame =================
 
-    public static void OnFrame()
+    /// Driven from [Tick] on Program.OnPreRender, so it runs with KSA's UI on
+    /// or off. Interaction lives here rather than in OnGui — that hook stops
+    /// firing when the UI is hidden, which made the monitors uninteractable.
+    ///
+    /// ImGui IO is still valid here: Program.PrepareImGui calls
+    /// ImGuiBackend.NewFrame + ImGui.NewFrame unconditionally, before the
+    /// DrawUI gates, so the backend keeps feeding it from GLFW.
+    public static void Tick()
     {
         if (McDebug.ShuttingDown) return;
 
@@ -869,6 +1027,14 @@ internal static unsafe class McWorldScreen
 
         try { TickInteraction(); }
         catch (Exception ex) { McLog.Error("world screen input", ex); }
+    }
+
+    /// ImGui window drawing only. Needs an open ImGui frame, so it stays on
+    /// the GUI hook and is skipped with the UI hidden — which is correct, the
+    /// settings window shouldn't draw then anyway.
+    public static void OnGui()
+    {
+        if (McDebug.ShuttingDown) return;
 
         try { DrawSettingsWindow(); }
         catch (Exception ex) { McLog.Error("world screen settings", ex); }
@@ -900,6 +1066,7 @@ internal static unsafe class McWorldScreen
         if (cam is null) { Status = "no camera"; Release(); return; }
 
         var io = ImGui.GetIO();
+        bool ui = UiOwnsMouse();
 
         // One ray per frame, not one matrix inverse per instance.
         bool haveRay = TryMouseRay(cam, io.MousePos, out float3 dir);
@@ -959,15 +1126,21 @@ internal static unsafe class McWorldScreen
         if (!Playing)
         {
             Release();
-            bool over = hit && !io.WantCaptureMouse && McPanelTexture.HitButton(bestU, bestV);
+
+            // Esc during startup cancels the armed capture.
+            if (ImGui.IsKeyPressed(ImGuiKey.Escape)) _pendingCapture = null;
+
+            bool over = hit && !ui && McPanelTexture.HitButton(bestU, bestV);
             if (over && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
             {
                 McLog.Line($"Play clicked on '{best!.Name}'");
+                _pendingCapture = best;
+                _pendingCaptureFrames = PendingCaptureWindow;
                 RequestPlay?.Invoke();
                 Status = "starting";
                 return;
             }
-            if (hit && !io.WantCaptureMouse) ImGui.SetNextFrameWantCaptureMouse(true);
+            if (hit && !ui) ImGui.SetNextFrameWantCaptureMouse(true);
             Status = over ? "Play Minecraft" : (hit ? "hovering plate" : "idle - aim at a plate");
             return;
         }
@@ -975,30 +1148,92 @@ internal static unsafe class McWorldScreen
         var game = Game!;
         bool gameGrab = game.GameGrabbed;
 
+        // A Play click armed a capture. Consume it once the game is grabbed —
+        // deliberately NOT requiring a hit, since the cursor may have drifted
+        // off the panel while the level generated.
+        if (_pendingCapture is { } pending)
+        {
+            if (!HostAlive(pending, out _) || !pending.Enabled || !pending.CaptureAllowed)
+            {
+                _pendingCapture = null;
+            }
+            else if (gameGrab)
+            {
+                Engage(pending);
+                Status = $"captured '{pending.Name}'";
+                return;
+            }
+            else if (--_pendingCaptureFrames <= 0)
+            {
+                _pendingCapture = null;   // opened in a menu; stop waiting
+            }
+        }
+
+        // Return to Game / Esc closed the pause menu. Re-capture the panel we
+        // were on. No hit required and no frame budget — browsing the options
+        // can take as long as it takes.
+        if (gameGrab && _resumeOnGrab is { } resume)
+        {
+            _resumeOnGrab = null;
+            if (HostAlive(resume, out _) && resume.Enabled && resume.CaptureAllowed)
+            {
+                Engage(resume);
+                Status = $"captured '{resume.Name}'";
+                return;
+            }
+        }
+
         if (_captured is not null)
         {
             ForwardKeys(game);
+            _forwarding = true;
             ImGui.SetNextFrameWantCaptureKeyboard(true);
             ImGui.SetNextFrameWantCaptureMouse(true);
-            if (ImGui.IsKeyPressed(ImGuiKey.Escape) || !gameGrab) Release();
+
+            if (ImGui.IsKeyPressed(ImGuiKey.Escape) || !gameGrab)
+            {
+                // Esc does both: it's forwarded above, so the game opens its
+                // menu and un-grabs. Remember the panel so closing the menu
+                // re-captures it. Set AFTER Release, which clears the memory.
+                var was = _captured;
+                Release();
+                _resumeOnGrab = was;
+            }
+
             Status = $"captured '{_captured?.Name}' - Esc to release";
             return;
         }
 
-        if (!hit) { Status = "no panel under cursor"; return; }
-        if (io.WantCaptureMouse) { Status = "ImGui owns the mouse"; return; }
+        if (!hit)
+        {
+            // A deliberate click off the panel cancels the resume, so you can
+            // still get your mouse back without being dragged in.
+            if (ImGui.IsMouseClicked(ImGuiMouseButton.Left)) _resumeOnGrab = null;
+            StopForwarding();
+            Status = "no panel under cursor";
+            return;
+        }
+        if (ui) { StopForwarding(); Status = "ImGui owns the mouse"; return; }
 
         game.Enqueue(new McInput(McInput.Cursor, 0, 0, bestU * _texW, (1f - bestV) * _texH));
 
-        if (gameGrab && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+        // Capture only when the screen allows it. When it doesn't, the click
+        // falls through to the normal forwarding below, so the screen stays
+        // interactive without ever locking the mouse.
+        if (gameGrab && best.CaptureAllowed && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
         {
             Engage(best!);
 
             // The engaging click must ALSO reach Minecraft. The raw GLFW
             // handler dropped it (capture wasn't set when the press arrived),
-            // so without this every GUI button needed two clicks: one to
-            // focus, one to act. The release arrives via the raw handler.
+            // so without this every GUI button needed two clicks.
             game.Enqueue(new McInput(McInput.Button, 0, McNative.GLFW_PRESS));
+
+            // Fast click: press and release in the same frame. The GLFW release
+            // already fired before capture was set, so the raw handler dropped
+            // it too — send it here or the game thinks the button is held.
+            if (ImGui.IsMouseReleased(ImGuiMouseButton.Left))
+                game.Enqueue(new McInput(McInput.Button, 0, McNative.GLFW_RELEASE));
 
             Status = $"captured '{best!.Name}'";
             return;
@@ -1016,20 +1251,40 @@ internal static unsafe class McWorldScreen
             game.Enqueue(new McInput(McInput.Scroll, 0, 0, io.MouseWheel));
 
         ForwardKeys(game);
+        _forwarding = true;
         ImGui.SetNextFrameWantCaptureMouse(true);
         ImGui.SetNextFrameWantCaptureKeyboard(true);
-        Status = gameGrab ? $"'{best!.Name}' - click to capture" : "menu - clicks go to GUI";
+        Status = gameGrab
+            ? (best.CaptureAllowed ? $"'{best!.Name}' - click to capture" : $"'{best!.Name}' - capture off")
+            : "menu - clicks go to GUI";
     }
 
     private static void ForwardKeys(McGameThread game)
     {
+        bool esc = ImGui.IsKeyDown(ImGuiKey.Escape);
+
         foreach (var (imKey, glfwKey) in McKeyMap.Pairs)
         {
+            // Escape: physical rising/falling edge only. IsKeyPressed defaults
+            // to repeat = true, and Minecraft's own repeat filter only catches
+            // GLFW_REPEAT — we send PRESS, so repeating it toggled the pause
+            // menu over and over while the key was held.
+            if (imKey == ImGuiKey.Escape)
+            {
+                if (esc && !_escDown)
+                    game.Enqueue(new McInput(McInput.Key, glfwKey, McNative.GLFW_PRESS));
+                if (!esc && _escDown)
+                    game.Enqueue(new McInput(McInput.Key, glfwKey, McNative.GLFW_RELEASE));
+                continue;
+            }
+
             if (ImGui.IsKeyPressed(imKey))
                 game.Enqueue(new McInput(McInput.Key, glfwKey, McNative.GLFW_PRESS));
             if (ImGui.IsKeyReleased(imKey))
                 game.Enqueue(new McInput(McInput.Key, glfwKey, McNative.GLFW_RELEASE));
         }
+
+        _escDown = esc;
     }
 
     /// Ego-space ray through the cursor. The camera is the ego origin, so the
@@ -1212,16 +1467,29 @@ internal static unsafe class McWorldScreen
 
     private static void Engage(Screen s)
     {
+        // Any engage supersedes both arms, so neither can fire twice.
+        _pendingCapture = null;
+        _resumeOnGrab = null;
         if (_captured == s) return;
         _captured = s;
         _haveLastCursor = false;
         ApplyCursor(true);
+
+        // Clean slate, then restore whatever is physically held. Without the
+        // clear, stale state from a previous session survives; without the
+        // resync, a key held across the boundary would stick up.
+        ResyncInput();
+        _forwarding = true;
+
         McLog.Line($"world screen captured '{s.Name}'");
     }
 
     private static void Release()
     {
-        // Capture/cursor only. Hover is owned by TickInteraction.
+        // Cleared first so every release path drops the resume memory; the
+        // menu-release site re-arms it afterwards.
+        _resumeOnGrab = null;
+        StopForwarding();
         if (_captured is null) { ApplyCursor(false); return; }
         McLog.Line($"world screen released '{_captured.Name}'");
         _captured = null;
@@ -1665,6 +1933,19 @@ internal static unsafe class McWorldScreen
             ImGui.Text((ImString)$"hovered: {sel.Hovered}   uv: ({sel.U:F3}, {sel.V:F3})");
             ImGui.Text((ImString)$"cache: {McMonitorPart.HitStatus}");
 
+            bool pen = sel.Enabled;
+            if (ImGui.Checkbox((ImString)"Screen enabled", ref pen))
+            {
+                sel.Enabled = pen;
+                if (!pen) OnScreenRemoved(sel);
+            }
+
+            bool pcap = sel.CaptureAllowed;
+            if (ImGui.Checkbox((ImString)"Capture allowed", ref pcap)) sel.CaptureAllowed = pcap;
+
+            bool plon = sel.LightOn;
+            if (ImGui.Checkbox((ImString)"Light enabled", ref plon)) sel.LightOn = plon;
+
             float pli = sel.LightIntensity;
             if (NumberInputFree("Light intensity", ref pli, 0f, 0.02f, "%.2f"))
                 sel.LightIntensity = pli;
@@ -1836,6 +2117,9 @@ internal static unsafe class McWorldScreen
         // ---- light ----------------------------------------------------------
         ImGui.SeparatorText((ImString)"Light");
 
+        bool lon = sel.LightOn;
+        if (ImGui.Checkbox((ImString)"Light enabled", ref lon)) sel.LightOn = lon;
+
         float li = sel.LightIntensity;
         if (NumberInputFree("Light intensity", ref li, 0f, 0.02f, "%.2f")) sel.LightIntensity = li;
 
@@ -1846,6 +2130,7 @@ internal static unsafe class McWorldScreen
             sel.WidthMeters = 2f; sel.HeightMeters = 1.125f;
             sel.CurvatureDeg = 0; sel.Convex = false; sel.Bend = BendAxis.Y;
             sel.LightIntensity = 0.25f;
+            sel.LightOn = true;
         }
 
         // ---- global ---------------------------------------------------------

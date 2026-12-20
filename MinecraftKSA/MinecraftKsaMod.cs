@@ -86,8 +86,14 @@ public sealed class MinecraftKsaMod
 
         const BindingFlags inst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
-        // false => skip the original. Either surface owning the mouse counts.
-        bool Skip() => !(_window?.Captured == true || McWorldScreen.Captured);
+        // false => skip the original. Hovering counts as well as capture:
+        // while the cursor is over a panel, Program.OnMouseButton would
+        // otherwise let PartPicking consume the click on the monitor itself.
+        // Press and release are skipped consistently, so _heldMouseButtons
+        // stays balanced.
+        bool Skip() => !(_window?.Captured == true
+                         || McWorldScreen.Captured
+                         || McWorldScreen.Hovering);
 
         void Patch(string name, ref IDisposable? slot)
         {
@@ -108,6 +114,15 @@ public sealed class MinecraftKsaMod
         McWorldScreen.RequestPlay = PlayMinecraft;
         McWorldScreen.RequestDisplay = SetDisplay;
         McWorldScreen.Install();
+
+        // Monitor part right-click menu: a third Harmony instance, postfix on
+        // Part.ShowContextMenu.
+        McMonitorPart.InstallMenu();
+
+        // Per-frame tick: a fourth Harmony instance, postfix on
+        // Program.OnPreRender. Runs with the UI on or off.
+        McTickRunner.Install();
+        McTickRunner.Register(typeof(MinecraftKsaMod).Assembly, this);
     }
 
     /// A world plate's Play button, or the Screen Spawner's Play button.
@@ -189,6 +204,20 @@ public sealed class MinecraftKsaMod
         Log("session started");
     }
 
+    /// Every frame from Program.OnPreRender, UI on or off. No ImGui here —
+    /// OnPreRender is outside the ImGui frame, so Begin/End would fault.
+    [Tick]
+    public void OnTick(double dt)
+    {
+        if (McDebug.ShuttingDown) return;
+
+        try { _window?.Tick(dt); }
+        catch (Exception ex) { McLog.Error("OnTick", ex); }
+
+        try { McWorldScreen.Tick(); }
+        catch (Exception ex) { McLog.Error("WorldScreen.Tick", ex); }
+    }
+
     [StarMapAfterGui]
     public void OnAfterGui(double dt)
     {
@@ -197,9 +226,10 @@ public sealed class MinecraftKsaMod
         try { _window?.Draw(dt); }
         catch (Exception ex) { McLog.Error("OnAfterGui", ex); }
 
-        // Part sync, curved-mesh build, nearest-hit interaction, Screen Spawner.
-        try { McWorldScreen.OnFrame(); }
-        catch (Exception ex) { McLog.Error("WorldScreen", ex); }
+        // Interaction reads io.MousePos and the edge-triggered IsMouseClicked,
+        // so it stays inside the GUI frame.
+        try { McWorldScreen.OnGui(); }
+        catch (Exception ex) { McLog.Error("WorldScreen.OnGui", ex); }
 
         try { McMenu.DrawDebugWindow(); }
         catch (Exception ex) { McLog.Error("DebugWindow", ex); }
@@ -225,10 +255,14 @@ public sealed class MinecraftKsaMod
         _mousePatch?.Dispose();
         _scrollPatch?.Dispose();
 
+        // Stop ticking before anything it touches goes away.
+        McTickRunner.Uninstall();
+
         // Before TeardownSession: the world renderer's descriptor sets still
         // reference the texture view. Uninstall skips device work when shutting
         // down.
         McWorldScreen.Uninstall();
+        McMonitorPart.UninstallMenu();
 
         TeardownSession();
 

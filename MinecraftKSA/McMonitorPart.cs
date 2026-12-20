@@ -1,18 +1,23 @@
+using Brutal.ImGuiApi;
 using Brutal.Numerics;
 using Brutal.Render.Mesh;
+using Brutal.Strings;
 using Brutal.VulkanApi;
+using HarmonyLib;
 using KSA;
 using RenderCore;
+using System.Reflection;
 
 namespace MinecraftKSA;
 
 /// Everything about the Minecraft monitor part.
 ///
-/// RENDERING: the screen subpart has NO PartModelDynamic — McWorldScreen draws
-/// its geometry with the same unlit technique the free screens use. That buys
-/// point sampling and exact brightness; the part-model pipeline binds one
-/// linear/aniso sampler for every part, which softens Minecraft's pixel art.
-/// The housing still renders through the engine and casts the shadow.
+/// RENDERING: the screen subpart's geometry is drawn by McWorldScreen with the
+/// same unlit technique the free screens use. That buys point sampling and
+/// exact brightness; the part-model pipeline binds one linear/aniso sampler for
+/// every part, which softens Minecraft's pixel art. The engine also draws the
+/// placeholder underneath, which is what shows in the editor — our quad sits
+/// 2 mm proud of it in flight.
 ///
 /// GEOMETRY: cached per MeshReference, so monitor variants that share a screen
 /// mesh share one cache entry, and variants with different meshes each get
@@ -24,6 +29,10 @@ namespace MinecraftKSA;
 /// barycentric interpolation of the real mesh UVs, then converts to the
 /// free-screen V convention on the way out.
 ///
+/// CONTEXT MENU: a Harmony postfix on Part.ShowContextMenu appends per-part
+/// toggles to the flight right-click popup. The editor uses a different path
+/// (DrawPartUi -> DrawPartInfo, DrawSubPartUi), so this is flight-only.
+///
 /// Parts are keyed on Part.InstanceId. Part.Id is the template id and repeats
 /// across instances, so it cannot be used as a key.
 internal static class McMonitorPart
@@ -33,13 +42,10 @@ internal static class McMonitorPart
     /// SubPart Id of the screen, from McMonitorAssets.xml.
     private const string ScreenSubPartId = "McMonitor_Screen";
 
-    /// Point-light brightness for part screens. Matches the free-screen default.
-    private const float DefaultLightIntensity = 0.25f;
-
-    /// False: we draw the screen ourselves. Set true AND restore
-    /// PartModelDynamic on the screen subpart to go back to engine rendering
-    /// (lit, linear-filtered, but shadow-casting).
-    public static bool BindlessScreen = false;
+    /// Point-light brightness for part screens. Deliberately much higher than
+    /// the free-screen default (0.25) — a monitor is a lit panel in a cockpit,
+    /// not a floating display. Only seeds NEW proxies in SyncOne.
+    private const float DefaultLightIntensity = 5f;
 
     // ================= keyed geometry cache =================
 
@@ -159,7 +165,9 @@ internal static class McMonitorPart
 
     /// Resolves the screen subpart, records its mesh on the proxy, and builds
     /// the cache entry if missing. Called from McWorldScreen.OnFrame so drawing
-    /// and the light frame don't wait for the first hover.
+    /// and the light frame don't wait for the first hover. NOT gated on
+    /// Screen.Enabled — the light frame needs the cache even when the screen
+    /// is off.
     public static bool EnsureMeshCache(McWorldScreen.Screen s)
     {
         if (s.HostVehicle is not { } veh || veh.IsDisposed) return false;
@@ -212,6 +220,14 @@ internal static class McMonitorPart
             return u >= 0f && u <= 1f && v >= 0f && v <= 1f;
         }
         return false;
+    }
+
+    /// Geometry caches hold no GPU resources — McWorldScreen owns those — so
+    /// this only drops CPU arrays. Safe to call at any time.
+    public static void ClearGeometry()
+    {
+        _geom.Clear();
+        HitStatus = "idle";
     }
 
     // ================= transforms =================
@@ -333,6 +349,84 @@ internal static class McMonitorPart
         return null;
     }
 
+    // ================= flight context menu =================
+
+    private const string MenuHarmonyId = "MinecraftKSA.PartMenu";
+    private static Harmony? _menuHarmony;
+
+    /// Part.OnDrawUi calls ShowContextMenu while the popup is still open, with
+    /// ConsoleStyle.PushWidgetStyle already applied and EndPopup still to come,
+    /// so a postfix lands inside the open popup and inherits the console
+    /// styling. ShowContextMenu is public virtual with a single overload, and
+    /// Part is never subclassed by KSA, so patching the body covers every call.
+    public static void InstallMenu()
+    {
+        try
+        {
+            var target = typeof(Part).GetMethod(nameof(Part.ShowContextMenu),
+                BindingFlags.Instance | BindingFlags.Public);
+            var post = typeof(McMonitorPart).GetMethod(nameof(ContextMenuPostfix),
+                BindingFlags.Static | BindingFlags.Public);
+
+            if (target is null || post is null)
+            {
+                McLog.Line("Part.ShowContextMenu not found; part menu items disabled");
+                return;
+            }
+
+            _menuHarmony = new Harmony(MenuHarmonyId);
+            _menuHarmony.Patch(target, postfix: new HarmonyMethod(post));
+            McLog.Line("part menu hook installed (Part.ShowContextMenu)");
+        }
+        catch (Exception ex) { McLog.Error("part menu install", ex); }
+    }
+
+    public static void UninstallMenu()
+    {
+        try { _menuHarmony?.UnpatchAll(MenuHarmonyId); } catch { }
+        _menuHarmony = null;
+    }
+
+    /// Harmony postfix. __result is read-only here: we deliberately leave the
+    /// popup open so all toggles can be flipped in one visit.
+    public static void ContextMenuPostfix(Part __instance, bool __result)
+    {
+        if (__result) return;                                   // something already activated
+        if (__instance.Template.Id != TemplateId) return;
+
+        var s = Find(McWorldScreen.Instances, __instance.InstanceId);
+        if (s is null)
+        {
+            // SyncAll is throttled, so the proxy can lag a few frames behind a
+            // freshly placed part.
+            ImGui.SeparatorText((ImString)"Minecraft");
+            ImGui.Text((ImString)"initialising...");
+            return;
+        }
+
+        ImGui.SeparatorText((ImString)"Minecraft");
+
+        // Screen: texture + interaction + (if LightOn) the light. Disabling
+        // releases capture and hover first, otherwise the mouse would stay
+        // owned by a dead panel.
+        if (ImGui.MenuItem((ImString)"Screen enabled", (ImString)string.Empty, s.Enabled))
+        {
+            s.Enabled = !s.Enabled;
+            if (!s.Enabled) McWorldScreen.OnScreenRemoved(s);
+        }
+
+        // Capture: whether clicking locks the mouse into first-person control.
+        // Off keeps the screen interactive — cursor, GUI clicks, keys — but it
+        // never engages.
+        if (ImGui.MenuItem((ImString)"Capture allowed", (ImString)string.Empty, s.CaptureAllowed))
+            s.CaptureAllowed = !s.CaptureAllowed;
+
+        // Light: independent of the screen. Intensity is untouched here; it's
+        // the slider's job.
+        if (ImGui.MenuItem((ImString)"Light enabled", (ImString)string.Empty, s.LightOn))
+            s.LightOn = !s.LightOn;
+    }
+
     // ================= bindless screen texture (dormant) =================
 
     private const string TextureId = "McScreenPlaceholder";
@@ -345,6 +439,10 @@ internal static class McMonitorPart
     private static McTexture? _partTex;
     private static McTexture? _plateTex;
     private static McTexture? _hoverTex;
+
+    /// False: we draw the screen ourselves. Set true AND restore
+    /// PartModelDynamic on the screen subpart to go back to engine rendering.
+    public static bool BindlessScreen = false;
 
     public static bool TextureEnabled = true;
     public static string TextureStatus { get; private set; } = "off (own draw)";
@@ -469,14 +567,6 @@ internal static class McMonitorPart
         TextureStatus = BindlessScreen ? "idle" : "off (own draw)";
     }
 
-    /// Geometry caches hold no GPU resources — McWorldScreen owns those — so
-    /// this only drops CPU arrays. Safe to call at any time.
-    public static void ClearGeometry()
-    {
-        _geom.Clear();
-        HitStatus = "idle";
-    }
-
     // ================= hit-only proxies =================
 
     public static bool FollowParts = true;
@@ -489,6 +579,7 @@ internal static class McMonitorPart
     {
         var list = McWorldScreen.Instances;
 
+        // Free screens created before a vessel was controlled adopt one now.
         Vehicle? controlled = Program.ControlledVehicle;
         foreach (var s in list)
             if (!s.FromPart && s.HostVehicle is null && controlled is not null and not KittenEva)
@@ -504,7 +595,9 @@ internal static class McMonitorPart
 
         if ((_tick++ % System.Math.Max(1, SyncEveryFrames)) != 0) { DropDead(list); return; }
 
-        // Guard BEFORE clearing Seen, or a null system drops every proxy.
+        // CurrentSystem is null before a system is instantiated. Guard BEFORE
+        // clearing Seen, or every proxy would be marked unseen and then dropped
+        // by the sweep below.
         if (Universe.CurrentSystem is not { } system) { DropDead(list); return; }
 
         foreach (var s in list)
@@ -536,7 +629,9 @@ internal static class McMonitorPart
             var s = Find(list, p.InstanceId);
             if (s is null)
             {
-                // No width/height/offset: the part's own mesh is the surface.
+                // No width/height/offset: the part's own mesh is the surface,
+                // and both distance and the light frame come from the real
+                // geometry rather than a quad model.
                 s = new McWorldScreen.Screen
                 {
                     Name = $"Monitor {p.InstanceId}",
@@ -546,6 +641,8 @@ internal static class McMonitorPart
                     PartInstanceId = p.InstanceId,
                     Anchor = McWorldScreen.AnchorMode.Part,
                     LightIntensity = DefaultLightIntensity,
+                    LightOn = true,
+                    CaptureAllowed = true,
                 };
                 list.Add(s);
                 McLog.Line($"monitor part {p.InstanceId} on '{veh.Id}' -> proxy");

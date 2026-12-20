@@ -19,6 +19,14 @@ internal sealed class McWindow : IDisposable
     private bool _justEngaged;
     private int _frame;
 
+    /// True while we are actually forwarding input to the game.
+    private bool _forwarding;
+
+    /// Physical Escape state, so it can be forwarded on edges only. ImGui's
+    /// IsKeyPressed defaults to repeat = true, and Escape toggles the pause
+    /// menu — repeating it flaps the menu while the key is held.
+    private bool _escDown;
+
     private int _viewW, _viewH;
 
     // raw-count look
@@ -60,6 +68,53 @@ internal sealed class McWindow : IDisposable
     private bool CanCapture =>
         Open && !WorldMode && McDebug.Texture && _game.Ready && !_game.Quit
         && _tex is { Valid: true };
+
+    // ================= input state reconciliation =================
+
+    /// Minecraft keeps its own key-down and button-down state. We stop
+    /// forwarding on disengage, so anything held at that moment would never
+    /// get its release and would stay down until physically pressed again.
+    /// Releases for keys that aren't down are harmless no-ops.
+    private void ClearAllInput()
+    {
+        if (McDebug.ShuttingDown || _game.Quit) return;
+
+        foreach (var (_, glfwKey) in McKeyMap.Pairs)
+            _game.Enqueue(new McInput(McInput.Key, glfwKey, McNative.GLFW_RELEASE));
+        for (int b = 0; b < 3; b++)
+            _game.Enqueue(new McInput(McInput.Button, b, McNative.GLFW_RELEASE));
+    }
+
+    /// Clear, then re-send every key that is physically down right now.
+    /// Clearing alone on capture would break a held key: we'd send its release
+    /// and ImGui.IsKeyPressed would never re-fire, so it would stay up until
+    /// re-pressed.
+    ///
+    /// Escape is deliberately excluded. It's a toggle in Minecraft, and the
+    /// keypress that closed the pause menu is usually still held when the
+    /// grab-edge re-engage fires — replaying it immediately re-opened the menu.
+    /// Mouse buttons are excluded too: the engaging click is intentionally
+    /// swallowed here so it doesn't punch.
+    private void ResyncInput()
+    {
+        ClearAllInput();
+        if (McDebug.ShuttingDown || _game.Quit) return;
+
+        foreach (var (imKey, glfwKey) in McKeyMap.Pairs)
+        {
+            if (imKey == ImGuiKey.Escape) continue;
+            if (ImGui.IsKeyDown(imKey))
+                _game.Enqueue(new McInput(McInput.Key, glfwKey, McNative.GLFW_PRESS));
+        }
+    }
+
+    /// Idempotent: only fires on the forwarding -> not-forwarding transition.
+    private void StopForwarding()
+    {
+        if (!_forwarding) return;
+        _forwarding = false;
+        ClearAllInput();
+    }
 
     // --- raw input (only while this window owns capture) --------------------
 
@@ -110,9 +165,13 @@ internal sealed class McWindow : IDisposable
         if (focusEvent == GlfwFocusEvent.LostFocus) Disengage();
     }
 
-    // --- frame -------------------------------------------------------------
+    // --- tick: no ImGui -----------------------------------------------------
 
-    public void Draw(double dt)
+    /// Driven from [Tick] on Program.OnPreRender, so it runs with the UI on or
+    /// off. Quit handling, the audio decision and the world-mode frame pump
+    /// need no ImGui, so they live here rather than in Draw — otherwise hiding
+    /// KSA's UI would freeze the monitors and leave audio stuck on.
+    public void Tick(double dt)
     {
         if (McDebug.ShuttingDown) return;
 
@@ -121,7 +180,7 @@ internal sealed class McWindow : IDisposable
             if (Open || WorldMode) Log("game quit -> stopped");
             Open = false;
             McDebug.Texture = false;
-            // Stay in the current display mode; in World the green plate returns.
+            // Stay in the current display mode; in World the plate returns.
         }
 
         // Audio only while actually playing through a surface: a surface must
@@ -137,12 +196,50 @@ internal sealed class McWindow : IDisposable
             Log(wantAudio ? "audio on" : "audio off");
         }
 
-        // World mode: no ImGui window at all, but keep the texture alive and
-        // hand the view to the world panels and the monitor parts.
+        // World mode has no ImGui window at all, but the texture must stay
+        // alive for the world panels and the monitor parts.
+        if (WorldMode) PumpWorld();
+    }
+
+    /// World mode: drain frames and keep the GPU texture alive with no window.
+    /// Feeds the lighting sampler, the world quad, and the monitor parts.
+    private void PumpWorld()
+    {
+        if (!_game.Ready) { McWorldScreen.ClearTexture(); return; }
+
+        var frame = _game.TakeLatest();
+        if (frame is not null) { _viewW = frame.W; _viewH = frame.H; }
+
+        if (!McDebug.Texture)
+        {
+            McMonitorPart.RestoreTexture();   // before the view it points at goes away
+            if (_tex is not null) { _tex.Dispose(); _tex = null; }
+            McWorldScreen.ClearTexture();
+            return;
+        }
+
+        _tex ??= new McTexture();
+        if (frame is not null) _tex.Upload(frame.Pixels, frame.W, frame.H);
+
+        if (_tex.Valid)
+            McWorldScreen.Publish(_tex.View, _tex.Width, _tex.Height, frame?.Pixels);
+        else McWorldScreen.ClearTexture();
+
+        if (frame is not null)
+            McMonitorPart.PublishFrame(frame.Pixels, frame.W, frame.H);
+    }
+
+    // --- GUI frame ----------------------------------------------------------
+
+    public void Draw(double dt)
+    {
+        if (McDebug.ShuttingDown) return;
+
+        // World mode: the pump and the audio decision are in Tick. All that's
+        // left here is releasing the cursor, which touches ImGui.
         if (WorldMode)
         {
             Disengage();
-            PumpWorld();
             return;
         }
 
@@ -203,6 +300,18 @@ internal sealed class McWindow : IDisposable
                 _captured = want;
                 AnyCaptured = want;
                 ApplyCursor(want);
+
+                if (want)
+                {
+                    // Clean slate, then restore whatever is physically held.
+                    ResyncInput();
+                    _forwarding = true;
+                }
+                else
+                {
+                    StopForwarding();
+                }
+
                 Log(want ? "captured (raw look)" : "released");
             }
         }
@@ -307,34 +416,6 @@ internal sealed class McWindow : IDisposable
         }
     }
 
-    /// World mode: drain frames and keep the GPU texture alive with no window.
-    /// Feeds the lighting sampler, the world quad, and the monitor parts.
-    private void PumpWorld()
-    {
-        if (!_game.Ready) { McWorldScreen.ClearTexture(); return; }
-
-        var frame = _game.TakeLatest();
-        if (frame is not null) { _viewW = frame.W; _viewH = frame.H; }
-
-        if (!McDebug.Texture)
-        {
-            McMonitorPart.RestoreTexture();   // before the view it points at goes away
-            if (_tex is not null) { _tex.Dispose(); _tex = null; }
-            McWorldScreen.ClearTexture();
-            return;
-        }
-
-        _tex ??= new McTexture();
-        if (frame is not null) _tex.Upload(frame.Pixels, frame.W, frame.H);
-
-        if (_tex.Valid)
-            McWorldScreen.Publish(_tex.View, _tex.Width, _tex.Height, frame?.Pixels);
-        else McWorldScreen.ClearTexture();
-
-        if (frame is not null)
-            McMonitorPart.PublishFrame(frame.Pixels, frame.W, frame.H);
-    }
-
     /// Menu-mode cursor/clicks and keyboard. While captured, look/buttons/wheel
     /// come from the GLFW handlers above as raw device counts.
     private void RouteGuiAndKeys(int gw, int gh, float2 min, float2 max,
@@ -381,15 +462,33 @@ internal sealed class McWindow : IDisposable
             }
         }
 
-        if (!focused) return;
+        if (!focused) { StopForwarding(); return; }
+
+        bool esc = ImGui.IsKeyDown(ImGuiKey.Escape);
 
         foreach (var (imKey, glfwKey) in McKeyMap.Pairs)
         {
+            // Escape: physical rising/falling edge only. IsKeyPressed defaults
+            // to repeat = true, and Minecraft's own repeat filter only catches
+            // GLFW_REPEAT — we send PRESS, so repeating it toggled the pause
+            // menu over and over while the key was held.
+            if (imKey == ImGuiKey.Escape)
+            {
+                if (esc && !_escDown)
+                    _game.Enqueue(new McInput(McInput.Key, glfwKey, McNative.GLFW_PRESS));
+                if (!esc && _escDown)
+                    _game.Enqueue(new McInput(McInput.Key, glfwKey, McNative.GLFW_RELEASE));
+                continue;
+            }
+
             if (ImGui.IsKeyPressed(imKey))
                 _game.Enqueue(new McInput(McInput.Key, glfwKey, McNative.GLFW_PRESS));
             if (ImGui.IsKeyReleased(imKey))
                 _game.Enqueue(new McInput(McInput.Key, glfwKey, McNative.GLFW_RELEASE));
         }
+
+        _escDown = esc;
+        _forwarding = true;
 
         ImGui.SetNextFrameWantCaptureKeyboard(true);
         if (_captured || hovered) ImGui.SetNextFrameWantCaptureMouse(true);
@@ -442,11 +541,13 @@ internal sealed class McWindow : IDisposable
 
     private void Disengage()
     {
+        StopForwarding();
         _engaged = false;
         _captured = false;
         AnyCaptured = false;
         _justEngaged = false;
         _haveLastCursor = false;
+        _escDown = false;
         ApplyCursor(false);
     }
 

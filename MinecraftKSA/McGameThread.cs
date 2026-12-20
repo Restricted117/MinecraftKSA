@@ -46,6 +46,7 @@ internal sealed unsafe class McGameThread : IDisposable
 
     private int _w, _h;
     private int _pendingW = -1, _pendingH = -1;
+
     private volatile bool _ready;
     private volatile bool _quit;
     private int _grabbed = 1;
@@ -268,7 +269,9 @@ internal sealed unsafe class McGameThread : IDisposable
             case McInput.Look: McNative.mc_look_delta(e.A, e.B); break;
             case McInput.Focus: McNative.mc_set_focused(e.Code); break;
             case McInput.Grab: McNative.mc_set_grabbed(e.Code); break;
-            case McInput.Audio: McNative.mc_set_audio_enabled(e.Code); break;
+            // Mute, not stop. Code is 1 for audible, 0 for silent; the streams
+            // keep advancing so unmuting resumes mid-track.
+            case McInput.Audio: McNative.mc_set_audio_muted(e.Code == 0 ? 1 : 0); break;
             case McInput.Fps: McNative.mc_set_fps_limit(e.Code); break;
         }
     }

@@ -85,6 +85,8 @@ internal static unsafe class McNative
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void mc_set_focused(int f);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void mc_set_grabbed(int g);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void mc_set_audio_enabled(int on);
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void mc_set_audio_muted(int on);
+
 
     // ---- status ------------------------------------------------------------
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int mc_should_close();
