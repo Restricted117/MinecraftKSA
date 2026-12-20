@@ -8,6 +8,7 @@
 void Sound_init(bool musicEnabled, bool soundEnabled);
 void Sound_shutdown(void);
 void Sound_setEnabled(bool music, bool sound);
+void Sound_setMuted(bool muted);
 
 // host mute: drops every active music stream and voice immediately.
 // Needed because the mixer runs on the audio backend's own thread — stopping

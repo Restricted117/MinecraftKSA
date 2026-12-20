@@ -1,22 +1,18 @@
 // minecraft.c: window, main loop, input, camera, picking and the network glue
 // must come before anything that pulls in windows.h, glew does
 #include "net/connection.h"
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #include <string.h>
 #include <math.h>
 #include <float.h>
-
 #include <GL/glew.h>
 #include <GL/glu.h>
 #include <GLFW/glfw3.h>
-
 #include "common.h"
 #include "math_helper.h"
 #include "paths.h"
-
 #include "level/level.h"
 #include "level/level_renderer.h"
 #include "renderer/frustum.h"
@@ -69,6 +65,7 @@ static int mobCount = 0;
 static int arrowCount = 0;
 static int itemCount = 0;
 static int tntCount = 0;
+
 // F5, offline only
 static bool gRaining = false;
 
@@ -128,6 +125,7 @@ static bool gMultiplayer = false;  // Minecraft.connectionManager != null
 static bool gTickBroke = false;
 static bool gConnecting = false;   // the connect thread is running
 static bool gLoading    = false;   // from the connect until LevelFinalize
+
 static NetConnection gConn;
 static char gConnectHost[256] = "";
 static int  gConnectPort = 25565;
@@ -143,8 +141,8 @@ static int texIcons = 0;
 static LavaTextureFX  gLavaFX;
 static WaterTextureFX gWaterFX;
 static TextureFX* gTextureFX[2];
-static char gLoadTitle[64];
 
+static char gLoadTitle[64];
 static Tessellator hudTess;
 static Font gFont;
 static char gFpsText[64] = "";     // starts as an empty line
@@ -162,7 +160,6 @@ static int gIsFullscreen = 0;
 static char gHoveredTabName[65] = "";
 
 static float fogRed, fogGreen, fogBlue;
-
 static int       isHitNull = 1;
 static HitResult hitResult;
 // the entity under the crosshair, its name tag is drawn
@@ -179,9 +176,9 @@ static void computeGuiMouse(int* xm, int* ym);
 void Minecraft_setScreen(Screen* screen);
 
 /* ======================================================================
- *  MC_EMBEDDED — host-driven build (KSA). No visible window, no swap,
- *  no exit(), input injected by the host.
- * ==================================================================== */
+   MC_EMBEDDED — host-driven build (KSA). No visible window, no swap,
+   no exit(), input injected by the host.
+   ==================================================================== */
 #ifdef MC_EMBEDDED
 #  ifdef _WIN32
 #    define MC_EXPORT __declspec(dllexport)
@@ -193,16 +190,17 @@ void Minecraft_setScreen(Screen* screen);
 #endif
 
 #ifdef MC_EMBEDDED
-static int    embKeys[512];              /* shadow GLFW key state    */
-static int    embMouse[8];               /* shadow GLFW button state */
-static double embCursorX, embCursorY;    /* absolute, game-window px */
-static double embLookDx, embLookDy;      /* accumulated look delta   */
+static int    embKeys[512];              /* shadow GLFW key state      */
+static int    embMouse[8];               /* shadow GLFW button state   */
+static double embCursorX, embCursorY;    /* absolute, game-window px   */
+static double embLookDx, embLookDy;      /* accumulated look delta     */
 static int    embGrabbed = 1;
 static int    embFocused = 1;
 static int    embClose   = 0;
 static int    embGlError = 0;
 static int    embInited  = 0;
-static int    embAudioEnabled = 1;       /* host mute, see mc_set_audio_enabled */
+static int    embAudioEnabled = 1;       /* host mute, see mc_set_audio_muted */
+
 static GLuint embFbo, embColorTex, embDepthRb, embPbo;
 static int    embFboW, embFboH;
 static char   embGlErrorWhere[64] = "";
@@ -261,7 +259,6 @@ static int loadTextureR(const char* rel, GLint filter) {
 // Minecraft.releaseMouse, clears the keys and opens the pause menu
 static void releaseMouseAndOpenPause(void) {
     if (activeScreen) return;
-
     int fbw, fbh;
     platFramebufferSize(&fbw, &fbh);
     int screenWidth  = fbw * 240 / fbh;
@@ -339,20 +336,17 @@ static void GameMode_tick(void) {
 
 void Minecraft_generateNewLevelSized(int sizePreset) {
     int size = 128 << sizePreset;
-
     Sound_detachAll();
     mobCount = 0;
     arrowCount = 0;
     itemCount = 0;
     tntCount = 0;
-
     LevelRenderer_destroy(&levelRenderer);
     Level_resize(&level, size, size, 64);
     GameMode_spawnInitial(&level);
     GameMode_setLevel(&level);
     LevelRenderer_init(&levelRenderer, &level, texTerrain);
     levelRenderer.drawDistance = gOptions.viewDistance;
-
     // a new player, and the particles are cleared
     memset(&player, 0, sizeof player);
     Player_init(&player, &level);
@@ -593,7 +587,7 @@ void Minecraft_despawnNetworkPlayer(int id) {
 // Minecraft.addChatMessage, the newest line goes first
 void Minecraft_addChatLine(const char* text) {
     if (chatLineCount == CHAT_BACKLOG_MAX) chatLineCount--;
-    memmove(&chatLines[1], &chatLines[0], sizeof(ChatLine) * chatLineCount);
+    memmove(chatLines + 1, chatLines, sizeof(ChatLine) * chatLineCount);
     chatLineCount++;
     ChatLine* line = &chatLines[0];
     snprintf(line->text, sizeof line->text, "%s", text);
@@ -601,8 +595,8 @@ void Minecraft_addChatLine(const char* text) {
 }
 
 void Minecraft_beginLevelLoading(const char* title) {
-    int i = 0;
-    for (; title[i] != '\0' && i < 63; ++i) gLoadTitle[i] = title[i];
+    int i;
+    for (i = 0; title[i] != '\0' && i < 63; ++i) gLoadTitle[i] = title[i];
     gLoadTitle[i] = '\0';
 
     int fbw, fbh;
@@ -629,15 +623,14 @@ static void Minecraft_drawLoadingScreen(int percent) {
     long long now = currentTimeMillis();
     if (now - gLastLoadingDraw >= 0 && now - gLastLoadingDraw < 20) return;
     gLastLoadingDraw = now;
+
     int fbw, fbh;
     platFramebufferSize(&fbw, &fbh);
     int screenWidth  = fbw * 240 / fbh;
     int screenHeight = 240;
 
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
     glBindTexture(GL_TEXTURE_2D, texDirt);
-
     Tessellator_begin(&hudTess);
     Tessellator_color(&hudTess, 0.2509804f, 0.2509804f, 0.2509804f); // 0x404040
     float s = 32.0f;
@@ -651,7 +644,6 @@ static void Minecraft_drawLoadingScreen(int percent) {
         glDisable(GL_TEXTURE_2D);
         int m = screenWidth / 2 - 50;
         int n = screenHeight / 2 + 16;
-
         Tessellator_begin(&hudTess);
         Tessellator_color(&hudTess, 0.5019608f, 0.5019608f, 0.5019608f); // 0x808080 track
         Tessellator_vertex(&hudTess, (float)m,         (float)n,       0.0f);
@@ -680,8 +672,8 @@ static void Minecraft_drawLoadingScreen(int percent) {
 }
 
 void Minecraft_levelLoadUpdate(const char* status) {
-    int i = 0;
-    for (; status[i] != '\0' && i < 63; ++i) gLoadStatus[i] = status[i];
+    int i;
+    for (i = 0; status[i] != '\0' && i < 63; ++i) gLoadStatus[i] = status[i];
     gLoadStatus[i] = '\0';
     Minecraft_drawLoadingScreen(-1);
 }
@@ -712,7 +704,6 @@ const char* Minecraft_getHoveredTabName(void) {
 
 static void keyCallback(GLFWwindow* w, int key, int scancode, int action, int mods) {
     (void)w; (void)scancode; (void)mods;
-
     // keys go to the open screen, only the chat screen gets key repeat
     if (activeScreen && !activeScreen->allowUserInput) {
         // ESC toggles the pause menu: handleKeyEvent opens it, this closes it.
@@ -727,7 +718,6 @@ static void keyCallback(GLFWwindow* w, int key, int scancode, int action, int mo
         if (activeScreen->keyPressed) activeScreen->keyPressed(activeScreen, 0, key);
         return;
     }
-
     if (action == GLFW_PRESS || action == GLFW_RELEASE) queueInput(EVENT_KEY, key, action == GLFW_PRESS);
 }
 
@@ -747,10 +737,8 @@ static void charCallback(GLFWwindow* w, unsigned int codepoint) {
 static void scrollCallback(GLFWwindow* w, double xoffset, double yoffset) {
     (void)w; (void)xoffset;
     if (activeScreen) return;
-
     int dir = (yoffset > 0.0) ? 1 : (yoffset < 0.0) ? -1 : 0;
     if (dir == 0) return;
-
     queueInput(EVENT_WHEEL, dir, true);
 }
 
@@ -777,6 +765,7 @@ static void updateFogColor(void) {
     fogRed   += (sr - fogRed)   * f;
     fogGreen += (sg - fogGreen) * f;
     fogBlue  += (sb - fogBlue)  * f;
+
     const Tile* t = tileAtEyes();
     if (t && t->liquidType == LIQUID_WATER) {
         fogRed = 0.02f; fogGreen = 0.02f; fogBlue = 0.2f;
@@ -791,6 +780,7 @@ static void setupFog(void) {
     glFogfv(GL_FOG_COLOR, color);
     glNormal3f(0.0f, -1.0f, 0.0f);
     glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+
     const Tile* t = tileAtEyes();
     if (t && t->liquidType != LIQUID_NONE) {
         GLfloat ambient[4] = { 0.4f, 0.3f, 0.3f, 1.0f };
@@ -843,7 +833,6 @@ static void setupEntityLighting(bool enable) {
         glDisable(GL_LIGHT0);
         return;
     }
-
     glEnable(GL_LIGHTING);
     glEnable(GL_LIGHT0);
     glEnable(GL_COLOR_MATERIAL);
@@ -858,7 +847,6 @@ static void setupEntityLighting(bool enable) {
     GLfloat lightDiffuse[4] = { 0.3f, 0.3f, 0.3f, 1.0f };
     GLfloat lightAmbient[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     GLfloat modelAmbient[4] = { 0.7f, 0.7f, 0.7f, 1.0f };
-
     glLightfv(GL_LIGHT0, GL_POSITION, lightDir);
     glLightfv(GL_LIGHT0, GL_DIFFUSE, lightDiffuse);
     glLightfv(GL_LIGHT0, GL_AMBIENT, lightAmbient);
@@ -889,11 +877,14 @@ static int init(Level* lvl, LevelRenderer* lr, Player* p) {
     gLastLoadingDraw = currentTimeMillis();
     Options_init(&gOptions);
     Sound_init(gOptions.music, gOptions.sound);
+#ifdef MC_EMBEDDED
+    /* a session restarted while the host is muted stays muted */
+    Sound_setMuted(!embAudioEnabled);
+#endif
     if (gConnectHost[0]) {
         NetConnection_startConnect(&gConn, gConnectHost, gConnectPort,
                                    gConnectUsername[0] ? gConnectUsername : "guest");
     }
-
     fps_init(gOptions.fpsLimit);
 
 #ifdef MC_EMBEDDED
@@ -913,10 +904,8 @@ static int init(Level* lvl, LevelRenderer* lr, Player* p) {
     }
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
-
     GLFWmonitor* monitor = glfwGetPrimaryMonitor();
     const GLFWvidmode* mode = glfwGetVideoMode(monitor);
-
     if (gIsFullscreen) {
         window = glfwCreateWindow(mode->width, mode->height, "Minecraft 0.30", monitor, NULL);
     } else {
@@ -941,22 +930,16 @@ static int init(Level* lvl, LevelRenderer* lr, Player* p) {
 #endif
 
     checkGlError("Pre startup");
-
     glEnable(GL_TEXTURE_2D);
     glShadeModel(GL_SMOOTH);
     glDisable(GL_LIGHTING);
-
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
     glClearColor(0.5f, 0.8f, 1.0f, 0.0f);
-
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
-
     // culling gets switched on at the start of every world frame
     glCullFace(GL_BACK);
     glFrontFace(GL_CCW);
-
     glEnable(GL_ALPHA_TEST);
     glAlphaFunc(GL_GREATER, 0.0f);
     checkGlError("Startup");
@@ -975,7 +958,6 @@ static int init(Level* lvl, LevelRenderer* lr, Player* p) {
 
     Tile_registerAll();
     Textures_setAnaglyph(gOptions.anaglyph3d);
-
     // "guest" when connecting without a name, "anonymous" otherwise
     const char* connectName = gConnectUsername[0] ? gConnectUsername : "guest";
     User_init(&user, gConnectHost[0] ? connectName : "anonymous");
@@ -1015,7 +997,6 @@ static int init(Level* lvl, LevelRenderer* lr, Player* p) {
 
     Player_init(p, lvl);
     Level_setPlayer(lvl, &p->e);
-
     World world = currentWorld();
     bool loadedPlayer = !gConnectHost[0] && Save_loadEntities(&world);
     GameMode_setLevel(lvl);
@@ -1034,7 +1015,6 @@ static int init(Level* lvl, LevelRenderer* lr, Player* p) {
         gConnecting = true;
         gLoading = true;
     }
-
     checkGlError("Post startup");
     return 1;
 }
@@ -1162,7 +1142,6 @@ static void drawGui(float partialTicks) {
     glBindTexture(GL_TEXTURE_2D, texGui);
     drawGuiBlit(screenWidth / 2 - 91, screenHeight - 22, 0, 0, 182, 22);
     drawGuiBlit(screenWidth / 2 - 91 - 1 + player.inventory.selected * 20, screenHeight - 22 - 1, 0, 22, 24, 22);
-
     glBindTexture(GL_TEXTURE_2D, texIcons);
     drawGuiBlit(screenWidth / 2 - 7, screenHeight / 2 - 7, 0, 0, 16, 16);
 
@@ -1173,7 +1152,6 @@ static void drawGui(float partialTicks) {
         int health = player.e.health;
         int lastHealth = player.e.lastHealth;
         JRandom_setSeed(&gHudRandom, (int32_t)((uint32_t)gHudTicks * 312871u));
-
         // only survival has hearts and air
         if (gSurvival) for (int i = 0; i < 10; ++i) {
             int bgFrame = flicker ? 1 : 0;
@@ -1208,7 +1186,6 @@ static void drawGui(float partialTicks) {
         if (slotId <= 0) continue;
         int hx = screenWidth / 2 - 90 + i * 20;
         int hy = screenHeight - 16;
-
         glPushMatrix();
         glTranslatef((float)hx, (float)hy, -50.0f);
         // the pickup pop
@@ -1217,7 +1194,7 @@ static void drawGui(float partialTicks) {
             float f3 = ((float)flash - partialTicks) / 5.0f;
             float f4 = -MathHelper_sin(f3 * f3 * 3.1415927f) * 8.0f;
             float f5 = MathHelper_sin(f3 * f3 * 3.1415927f) + 1.0f;
-            float f6 = MathHelper_sin(f3 * 3.1415927f) + 1.0f;
+            float f6 = MathHelper_sin(f3 * f3 * 3.1415927f) + 1.0f;
             glTranslatef(10.0f, f4 + 10.0f, 0.0f);
             glScalef(f5, f6, 1.0f);
             glTranslatef(-10.0f, -10.0f, 0.0f);
@@ -1234,7 +1211,6 @@ static void drawGui(float partialTicks) {
         if (slotTile) slotTile->renderGuiItem(slotTile, &hudTess);
         Tessellator_end(&hudTess);
         glPopMatrix();
-
         // the count only shows above 1
         if (player.inventory.count[i] > 1) {
             char countStr[8];
@@ -1301,7 +1277,6 @@ static void drawGui(float partialTicks) {
         for (int b = 0; b < playerMapCap; ++b) {
             for (int k = playerMapHead[b]; k >= 0; k = playerMapNext[k]) names[nameCount++] = netPlayers[playerMapSlot[k]].name;
         }
-
         // the hover is only checked while a screen is open, the mouse is hidden otherwise
         bool canHover = (activeScreen != NULL);
         int xm = 0, ym = 0;
@@ -1412,7 +1387,6 @@ static void pick(float t) {
         float ax = px - vx, ay = py - vy, az = pz - vz;
         dist = MathHelper_sqrt(ax * ax + ay * ay + az * az);
     }
-
     float range = gSurvival ? dist : 32.0f;
     float eye[3] = { px, py, pz }, end[3] = { px + dx * range, py + dy * range, pz + dz * range };
     AABB reachBox = AABB_expand(&player.e.boundingBox, dx * range, dy * range, dz * range);
@@ -1484,7 +1458,7 @@ void Minecraft_checkArrowPickups(Entity* playerEntity) {
 // the leaf textured particle of the creeper explosion
 void Minecraft_spawnExplosionParticle(Level* lvl, Entity* source, float x, float y, float z) {
     Particle p;
-    Particle_initTerrain(&p, lvl, x, y, z, 0.0f, 0.0f, 0.0f, &TILE_LEAVES);
+    Particle_initTerrain(&p, lvl, x, y, z, 0, 0, 0, &TILE_LEAVES);
     ParticleEngine_add(&particleEngine, &p);
 }
 
@@ -1553,9 +1527,9 @@ void Minecraft_spawnItem(Level* lvl, float x, float y, float z, int resource) {
 }
 
 // PrimedTnt's debris, textured as tnt
-void Minecraft_spawnTntParticle(Level* lvl, Entity* source, float x, float y, float z, float mx, float my, float mz) {
+void Minecraft_spawnTntParticle(Level* lvl, Entity* source, float x, float y, float z) {
     Particle p;
-    Particle_initTerrain(&p, lvl, x, y, z, mx, my, mz, &TILE_TNT);
+    Particle_initTerrain(&p, lvl, x, y, z, 0, 0, 0, &TILE_TNT);
     ParticleEngine_add(&particleEngine, &p);
 }
 
@@ -1566,7 +1540,7 @@ void Minecraft_spawnSmoke(Level* lvl, float x, float y, float z) {
 }
 
 // life < 0 keeps the full fuse
-void Minecraft_spawnPrimedTnt(Level* lvl, float x, float y, float z, int life) {
+void Minecraft_spawnPrimedTnt(Level* lvl, Entity* source, float x, float y, float z, int life) {
     if (tntCount >= MAX_TNTS) return;
     PrimedTnt* t = &tnts[tntCount++];
     PrimedTnt_init(t, lvl, x, y, z);
@@ -1725,7 +1699,6 @@ static void clickMouse(int button) {
         }
         return;
     }
-
     int x = hitResult.x, y = hitResult.y, z = hitResult.z;
     if (button != 0) {
         if (hitResult.f == 0) y--;
@@ -1740,7 +1713,6 @@ static void clickMouse(int button) {
         if (targetId != TILE_BEDROCK.id || player.userType >= 100) clickBlock(x, y, z);
         return;
     }
-
     int sel = Inventory_getSelected(&player.inventory);
     if (sel <= 0) return;
     if (targetId != 0 && targetId != TILE_WATER.id && targetId != TILE_CALM_WATER.id &&
@@ -1844,6 +1816,7 @@ static void handleKeyEvent(const InputEvent* ev) {
 // the gameplay half of Minecraft.tick: queued mouse and key events, click repeat, then mining
 static void tickInput(void) {
     if (!activeScreen && player.e.health <= 0) Minecraft_setScreen(NULL);
+
     if (!activeScreen || activeScreen->allowUserInput) {
         int n = inputQueueCount;
         inputQueueCount = 0;
@@ -1899,7 +1872,6 @@ static void computeGuiMouse(int* xm, int* ym) {
     platFramebufferSize(&fbw, &fbh);
     int screenWidth  = fbw * 240 / fbh;
     int screenHeight = 240;
-
     /* an open screen owns its own GUI space — use it, not the live framebuffer */
     int gw = activeScreen ? g_screenW : screenWidth;
     int gh = activeScreen ? g_screenH : screenHeight;
@@ -1907,7 +1879,6 @@ static void computeGuiMouse(int* xm, int* ym) {
     double curX, curY;
     platCursorPos(&curX, &curY);
     int ww, wh; platWindowSize(&ww, &wh);
-
     int mx = (int)curX;
     int my = wh - 1 - (int)curY;
     *xm = mx * gw / ww;
@@ -1940,19 +1911,15 @@ static void renderHand(Player* p, float partialTicks, int pass) {
         Cube_addBox(&handArmCube, -1, -2, -2, 4, 12, 4);
         handArmCubeBuilt = true;
     }
-
     // cleared so the hand never clips into blocks, it has to be the last 3d pass
     glClear(GL_DEPTH_BUFFER_BIT);
-
     float blend = prevHeldBlend + (heldBlend - prevHeldBlend) * partialTicks;
-
     glLoadIdentity();
     if (gOptions.anaglyph3d) {
         glTranslatef((float)(pass * 2 - 1) * 0.1f, 0.0f, 0.0f);
     }
     applyHurtTilt(p, partialTicks);
     if (gOptions.bobView) applyViewBob(p, partialTicks);
-
     // the light is placed in world orientation, then the hand is drawn in eye space
     glPushMatrix();
     glRotatef(p->e.prevXRotation + (p->e.xRotation - p->e.prevXRotation) * partialTicks, 1.0f, 0.0f, 0.0f);
@@ -1961,7 +1928,6 @@ static void renderHand(Player* p, float partialTicks, int pass) {
     glPopMatrix();
 
     glPushMatrix();
-
     const float baseScale = 0.8f;
     if (handSwinging) {
         float swing = ((float)handSwingTicks + partialTicks) / 7.0f;
@@ -1978,10 +1944,8 @@ static void renderHand(Player* p, float partialTicks, int pass) {
         glRotatef(rise * 80.0f, 0.0f, 1.0f, 0.0f);
         glRotatef(-MathHelper_sin(swing * swing * 3.1415927f) * 20.0f, 1.0f, 0.0f, 0.0f);
     }
-
     float brightness = Level_getBrightness(&level, (int)p->e.x, (int)p->e.y, (int)p->e.z);
     glColor4f(brightness, brightness, brightness, 1.0f);
-
     if (heldTileId > 0) {
         glScalef(0.4f, 0.4f, 0.4f);
         glTranslatef(-0.5f, -0.5f, -0.5f);
@@ -2001,10 +1965,8 @@ static void renderHand(Player* p, float partialTicks, int pass) {
         glScalef(0.0625f, 0.0625f, 0.0625f);
         Cube_render(&handArmCube);
     }
-
     glDisable(GL_RESCALE_NORMAL);
     glPopMatrix();
-
     setupEntityLighting(false);
 }
 
@@ -2027,7 +1989,7 @@ static void renderRain(const Player* p, float t) {
             int top = Level_getHighestTile(&level, x, z);
             int y0 = py - 5, y1 = py + 5;
             if (y0 < top) y0 = top;
-            if (y1 < top) y1 = top;
+            if (y1 > top) y1 = top;
             if (y0 == y1) continue;
             float scroll = ((float)((gRainTicks + x * 3121 + z * 418711) % 32) + t) / 32.0f;
             float dx = (float)x + 0.5f - p->e.x;
@@ -2055,7 +2017,6 @@ static void renderRain(const Player* p, float t) {
 static void render(Level* lvl, LevelRenderer* lr, Player* p, GLFWwindow* w, float t) {
     (void)w;
     (void)lvl;
-
     int fbw, fbh;
     platFramebufferSize(&fbw, &fbh);
     glViewport(0, 0, fbw, fbh);
@@ -2071,9 +2032,12 @@ static void render(Level* lvl, LevelRenderer* lr, Player* p, GLFWwindow* w, floa
     // the options screen and the F key only change gOptions, sync it here
     levelRenderer.drawDistance = gOptions.viewDistance;
 #ifdef MC_EMBEDDED
-    /* the host can mute everything without touching the in-game options */
-    Sound_setEnabled(embAudioEnabled && gOptions.music,
-                     embAudioEnabled && gOptions.sound);
+    /* The options own whether music/sound are enabled AT ALL. The host flag
+       only mutes: folding it into Sound_setEnabled makes mixMusic report
+       end-of-stream and renderChunk free the track, so it would restart on
+       unmute. Re-applied every frame so the in-game options can't undo it. */
+    Sound_setEnabled(gOptions.music, gOptions.sound);
+    Sound_setMuted(!embAudioEnabled);
 #else
     Sound_setEnabled(gOptions.music, gOptions.sound);
 #endif
@@ -2101,7 +2065,6 @@ static void render(Level* lvl, LevelRenderer* lr, Player* p, GLFWwindow* w, floa
         platSetCursorPos(cx, cy);
 #endif
     }
-
     pick(t);
 
     // anaglyph draws everything twice, once per eye
@@ -2111,12 +2074,10 @@ static void render(Level* lvl, LevelRenderer* lr, Player* p, GLFWwindow* w, floa
             if (pass == 0) glColorMask(GL_FALSE, GL_TRUE, GL_TRUE, GL_FALSE);
             else           glColorMask(GL_TRUE, GL_FALSE, GL_FALSE, GL_FALSE);
         }
-
         updateFogColor();
         glClearColor(fogRed, fogGreen, fogBlue, 0.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         glEnable(GL_CULL_FACE);
-
         setupCamera(p, t, pass);
         MC_STAGE("setupCamera");
 
@@ -2130,6 +2091,7 @@ static void render(Level* lvl, LevelRenderer* lr, Player* p, GLFWwindow* w, floa
         glEnable(GL_FOG);
         LevelRenderer_render(lr, p, 0);
         MC_STAGE("chunks opaque");
+
         if (isSolidAround((float)p->e.x, (float)p->e.y, (float)p->e.z, 0.1f)) {
             int bx = (int)p->e.x, by = (int)p->e.y, bz = (int)p->e.z;
             for (int x = bx - 1; x <= bx + 1; ++x)
@@ -2139,41 +2101,35 @@ static void render(Level* lvl, LevelRenderer* lr, Player* p, GLFWwindow* w, floa
         }
 
         setupEntityLighting(true);
-
         // BlockMap.render: the entity's grid cell (2 blocks bigger) has to be in view, a cell fully in
         // view draws everything in it, otherwise the entity's box decides
         float camX = p->e.prevX + (p->e.x - p->e.prevX) * t;
         float camY = p->e.prevY + (p->e.y - p->e.prevY) * t;
         float camZ = p->e.prevZ + (p->e.z - p->e.prevZ) * t;
-
         for (int i = 0; i < mobCount; ++i) {
             const Creature* c = &mobs[i];
             if (entityVisible(&frustum, &c->e, camX, camY, camZ)) {
                 Creature_render(c, t);
             }
         }
-
         for (int i = 0; i < netPlayerCount; ++i) {
             const NetworkPlayer* np = &netPlayers[netOrder[i]];
             if (entityVisible(&frustum, &np->e, camX, camY, camZ)) {
                 NetworkPlayer_render(np, t);
             }
         }
-
         for (int i = 0; i < arrowCount; ++i) {
             const Arrow* a = &arrows[i];
             if (entityVisible(&frustum, &a->e, camX, camY, camZ)) {
                 Arrow_render(a, t);
             }
         }
-
         for (int i = 0; i < itemCount; ++i) {
             const Item* it = &items[i];
             if (entityVisible(&frustum, &it->e, camX, camY, camZ)) {
                 Item_render(it, t);
             }
         }
-
         for (int i = 0; i < tntCount; ++i) {
             const PrimedTnt* tt = &tnts[i];
             if (entityVisible(&frustum, &tt->e, camX, camY, camZ)) {
@@ -2181,10 +2137,11 @@ static void render(Level* lvl, LevelRenderer* lr, Player* p, GLFWwindow* w, floa
             }
         }
         MC_STAGE("entities");
-
         setupEntityLighting(false);
+
         setupFog();
         ParticleEngine_render(&particleEngine, p, t);
+
         glBindTexture(GL_TEXTURE_2D, texRock);
         glEnable(GL_TEXTURE_2D);
         LevelRenderer_renderSurroundingGround(lr);
@@ -2207,6 +2164,7 @@ static void render(Level* lvl, LevelRenderer* lr, Player* p, GLFWwindow* w, floa
         glBindTexture(GL_TEXTURE_2D, texWater);
         LevelRenderer_renderSurroundingWater(lr);
         glDisable(GL_BLEND);
+
         glEnable(GL_BLEND);
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
         LevelRenderer_render(lr, p, 1);
@@ -2219,7 +2177,9 @@ static void render(Level* lvl, LevelRenderer* lr, Player* p, GLFWwindow* w, floa
         glDepthMask(GL_TRUE);
         glDisable(GL_BLEND);
         glDisable(GL_FOG);
+
         if (gRaining) renderRain(p, t);
+
         // only a network player draws anything
         for (int i = 0; i < netPlayerCount; ++i) {
             if (gHovered == &netPlayers[netOrder[i]].e)
@@ -2230,11 +2190,9 @@ static void render(Level* lvl, LevelRenderer* lr, Player* p, GLFWwindow* w, floa
         renderHand(p, t, pass);
         MC_STAGE("hand");
     }
-
     if (gOptions.anaglyph3d) {
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
     }
-
     drawGui(t);
     MC_STAGE("drawGui");
 
@@ -2296,7 +2254,6 @@ static void frameStep(Level* lvl, LevelRenderer* lr, Player* p) {
     }
 
     glEnable(GL_TEXTURE_2D);
-
     // while loading, tick draws the loading screen itself
     if (!gLoading) {
         if (screenWasActive && activeScreen && !activeScreen->allowUserInput) {
@@ -2409,7 +2366,6 @@ static void removeMob(int i) {
 
 static void tick(Player* p, GLFWwindow* w) {
     (void)w;
-
     gTickCount++;
     GameMode_tick();
 
@@ -2428,7 +2384,6 @@ static void tick(Player* p, GLFWwindow* w) {
     for (int i = 0; i < chatLineCount; i++) {
         chatLines[i].age++;
     }
-
     Sound_tickMusic();
 
     // our position goes out every tick, even before our SpawnPlayer arrives,
@@ -2504,7 +2459,6 @@ static void tick(Player* p, GLFWwindow* w) {
         Entity_gridTick(&mobs[i].e);
         i++;
     }
-
     // world gen mobs were added before the player, so they tick first
     Entity_gridInsert(&p->e);
     Player_onTick(p);
@@ -2521,7 +2475,6 @@ static void tick(Player* p, GLFWwindow* w) {
         Entity_gridTick(&arrows[i].e);
         i++;
     }
-
     for (int i = 0; i < itemCount; ) {
         Entity_gridInsert(&items[i].e);
         Item_onTick(&items[i]);
@@ -2533,7 +2486,6 @@ static void tick(Player* p, GLFWwindow* w) {
         Entity_gridTick(&items[i].e);
         i++;
     }
-
     for (int i = 0; i < tntCount; ) {
         Entity_gridInsert(&tnts[i].e);
         PrimedTnt_onTick(&tnts[i]);
@@ -2545,7 +2497,6 @@ static void tick(Player* p, GLFWwindow* w) {
         Entity_gridTick(&tnts[i].e);
         i++;
     }
-
     for (int i = 0; i < netPlayerCount; ) {
         NetworkPlayer* np = &netPlayers[netOrder[i]];
         Entity_gridInsert(&np->e);
@@ -2564,17 +2515,17 @@ static void tick(Player* p, GLFWwindow* w) {
 }
 
 /* ======================================================================
- *  Embedded C ABI — everything the host (KSA mod) calls.
- *
- *  Lifecycle: mc_create_context -> mc_init -> mc_frame* -> mc_shutdown
- *             -> mc_destroy_context.
- *  mc_shutdown leaves the GL context alive so mc_init can run again for a
- *  fresh session; only mc_destroy_context tears the window down.
- *
- *  Threading: mc_create_context / mc_destroy_context are MAIN THREAD ONLY
- *  (GLFW requirement). Everything else runs on the single game thread,
- *  which owns the GL context. Nothing here touches the host's Vulkan device.
- * ==================================================================== */
+   Embedded C ABI — everything the host (KSA mod) calls.
+
+   Lifecycle: mc_create_context -> mc_init -> mc_frame* -> mc_shutdown
+              -> mc_destroy_context.
+   mc_shutdown leaves the GL context alive so mc_init can run again for a
+   fresh session; only mc_destroy_context tears the window down.
+
+   Threading: mc_create_context / mc_destroy_context are MAIN THREAD ONLY
+   (GLFW requirement). Everything else runs on the single game thread,
+   which owns the GL context. Nothing here touches the host's Vulkan device.
+   ==================================================================== */
 #ifdef MC_EMBEDDED
 
 /* MAIN THREAD ONLY. Creates hidden window + GL context, loads GLEW,
@@ -2583,24 +2534,19 @@ MC_EXPORT int mc_create_context(int width, int height) {
     if (window) return 1;
     gWinWidth  = width  > 0 ? width  : 854;
     gWinHeight = height > 0 ? height : 480;
-
     if (!glfwInit()) return 0;
-
     glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
     glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_API);
     glfwWindowHint(GLFW_DOUBLEBUFFER, GLFW_FALSE);   /* we render to an FBO */
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);   /* PBOs */
     window = glfwCreateWindow(gWinWidth, gWinHeight, "MinecraftKSA", NULL, NULL);
-
     /* No hint getter exists; restore what Brutal set (Program.cs .ctor). */
     glfwDefaultWindowHints();
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     glfwWindowHint(GLFW_AUTO_ICONIFY, GLFW_FALSE);
     glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_TRUE);
-
     if (!window) return 0;
-
     glfwMakeContextCurrent(window);
     glHint(GL_PERSPECTIVE_CORRECTION_HINT, GL_NICEST);
     glfwSwapInterval(0);
@@ -2621,26 +2567,21 @@ MC_EXPORT void mc_destroy_context(void) {
 static int embCreateTargets(int w, int h) {
     if (w < 1) w = 1;
     if (h < 1) h = 1;
-
     if (!embFbo) glGenFramebuffers(1, &embFbo);
     glBindFramebuffer(GL_FRAMEBUFFER, embFbo);
-
     if (!embColorTex) glGenTextures(1, &embColorTex);
     glBindTexture(GL_TEXTURE_2D, embColorTex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, embColorTex, 0);
-
     if (!embDepthRb) glGenRenderbuffers(1, &embDepthRb);
     glBindRenderbuffer(GL_RENDERBUFFER, embDepthRb);
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, embDepthRb);
-
     embFboW = w; embFboH = h;
     GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     glBindTexture(GL_TEXTURE_2D, texTerrain);   /* tick() assumes terrain is bound */
-
     if (GLEW_VERSION_2_1) {
         if (!embPbo) glGenBuffers(1, &embPbo);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, embPbo);
@@ -2725,11 +2666,9 @@ MC_EXPORT void mc_resize(int w, int h) {
 MC_EXPORT int mc_frame(void* outPixels, int byteCount) {
     if (!window || !embFbo || !outPixels) return 0;
     if (byteCount < embFboW * embFboH * 4) return 0;
-
     glfwMakeContextCurrent(window);
     glBindFramebuffer(GL_FRAMEBUFFER, embFbo);
     MC_STAGE("bind fbo");
-
     frameStep(&level, &levelRenderer, &player);
     MC_STAGE("frameStep");
 
@@ -2769,7 +2708,6 @@ MC_EXPORT int mc_frame(void* outPixels, int byteCount) {
         fps_set_target(f > 0 ? (double)f : 240.0);
     }
     fps_wait();
-
     return embGlError == 0;
 }
 
@@ -2792,6 +2730,7 @@ MC_EXPORT void mc_char(unsigned int cp) { charCallback(window, cp); }
 
 /* absolute cursor inside the image rect, in game-window pixels (GUI hit-test) */
 MC_EXPORT void mc_cursor_pos(double x, double y) { embCursorX = x; embCursorY = y; }
+
 /* raw relative motion for the camera, accumulated until the next frame */
 MC_EXPORT void mc_look_delta(double dx, double dy) { embLookDx += dx; embLookDy += dy; }
 
@@ -2799,15 +2738,22 @@ MC_EXPORT void mc_set_focused(int f) { embFocused = f ? 1 : 0; }
 MC_EXPORT void mc_set_grabbed(int g) { platSetGrabbed(g); }
 MC_EXPORT int  mc_is_grabbed(void)   { return platGrabbed(); }
 
-/* Host mute. The mixer runs on the audio backend's own thread, so stopping
-   the game loop does not stop a track that is already loaded — Sound_stopAll
-   drops the streams outright. render() re-applies this every frame so the
-   in-game options can't undo it. */
+/* Host mute. Zeroes the mixer's output without touching the streams, so a
+   track keeps advancing and unmuting resumes mid-track. The old path called
+   Sound_setEnabled(false, ...) plus Sound_stopAll, which freed the decoded
+   buffer — mixMusic reports end-of-stream when music is disabled and
+   renderChunk frees it — so every unmute restarted the music.
+   render() re-applies this every frame so the in-game options can't undo it. */
+MC_EXPORT void mc_set_audio_muted(int muted) {
+    embAudioEnabled = muted ? 0 : 1;
+    Sound_setMuted(muted != 0);
+}
+
+/* Legacy alias. Kept so an older host build still links, but it now mutes
+   rather than stopping, and no longer clobbers the player's music/sound
+   options. */
 MC_EXPORT void mc_set_audio_enabled(int on) {
-    embAudioEnabled = on ? 1 : 0;
-    Sound_setEnabled(embAudioEnabled && gOptions.music,
-                     embAudioEnabled && gOptions.sound);
-    if (!embAudioEnabled) Sound_stopAll();
+    mc_set_audio_muted(on ? 0 : 1);
 }
 
 MC_EXPORT int  mc_should_close(void) { return embClose; }
@@ -2820,7 +2766,6 @@ MC_EXPORT void mc_set_fov(int fov)     { Minecraft_setFov(fov); }
 MC_EXPORT int  mc_get_fov(void)        { return Minecraft_getFov(); }
 MC_EXPORT void mc_set_fps_limit(int f) { Minecraft_setFpsLimit(f); }
 MC_EXPORT int  mc_get_fps_limit(void)  { return gOptions.fpsLimit; }
-
 MC_EXPORT const char* mc_last_gl_error_where(void) { return embGlErrorWhere; }
 
 MC_EXPORT int mc_resources_ok(void) {

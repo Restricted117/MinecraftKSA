@@ -6,7 +6,6 @@
 #include "audio_backend.h"
 #include "../jrandom.h"
 #include "../timer.h"
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -97,9 +96,18 @@ static bool gMusicThreadStarted = false;
 
 static bool gMusicEnabled = true;
 static bool gSoundEnabled = true;
+
+// Mute silences the OUTPUT without touching the streams, so playback position
+// survives. Disabling via gMusicEnabled would make mixMusic return false,
+// which renderChunk treats as end-of-stream and frees the buffer — the track
+// would restart from the beginning on unmute.
+static bool gMuted = false;
+
 static bool gBackendOk = false;
+
 static const Entity* gListener = NULL;
 static float gListenerX, gListenerY, gListenerZ, gListenerYaw;
+
 static JRandom gRandom;          // SoundManager.random
 static long long gLastMusic = 0;
 
@@ -125,14 +133,12 @@ static const SfxClip* loadSfx(const char* path) {
         if (!warned) { warned = true; fprintf(stderr, "[mc] sfx decode failed: %s\n", path); }
         return NULL;
     }
-
     // downmix to mono
     for (int i = 0; i < frames; ++i) {
         int sum = 0;
         for (int c = 0; c < channels; ++c) sum += output[i * channels + c];
         output[i] = (int16_t)(sum / channels);
     }
-
     SfxClip* clip = &gSfxCache[gSfxCacheCount++];
     snprintf(clip->path, sizeof clip->path, "%s", path);
     clip->data = output;
@@ -190,12 +196,10 @@ static bool mixVoice(Voice* v) {
 
     float pan = rotationDiff(v->x, v->z);
     float gain = distanceGain(v->x, v->y, v->z) * v->volume;
-
     int l0 = (int)((v->pan > 0.0f ? 1.0f - v->pan : 1.0f) * v->gain * 65536.0f);
     int r0 = (int)((v->pan < 0.0f ? 1.0f + v->pan : 1.0f) * v->gain * 65536.0f);
     int dl = (int)((pan > 0.0f ? 1.0f - pan : 1.0f) * gain * 65536.0f) - l0;
     int dr = (int)((pan < 0.0f ? pan + 1.0f : 1.0f) * gain * 65536.0f) - r0;
-
     if (dl != 0 || dr != 0) {
         for (int i = 0; i < n; ++i) {
             int l = l0 + dl * i / CHUNK;
@@ -209,13 +213,14 @@ static bool mixVoice(Voice* v) {
             gMixR[i] += data[i] * r0 >> 16;
         }
     }
-
     v->pan = pan;
     v->gain = gain;
     return alive;
 }
 
-// Music.play, raw stereo; disabling music discards active streams
+// Music.play, raw stereo. Returning false means END OF STREAM and renderChunk
+// frees the buffer — so the music *option* discards active streams, but a host
+// mute must not come through here (see gMuted).
 static bool mixMusic(MusicStream* m) {
     if (!gMusicEnabled) return false;
     int n = m->frames - m->pos;
@@ -248,7 +253,9 @@ static void renderChunk(void) {
         if (v->active && !mixVoice(v)) v->active = false;
     }
 
-    bool silent = !gMusicEnabled && !gSoundEnabled;
+    // Muted streams keep advancing above, so pos is preserved and unmuting
+    // resumes mid-track rather than restarting.
+    bool silent = gMuted || (!gMusicEnabled && !gSoundEnabled);
     for (int i = 0; i < CHUNK; ++i) {
         int l = gMixL[i], r = gMixR[i];
         if (l < -32000) l = -32000;
@@ -281,15 +288,15 @@ static void startMusicThread(void);
 void Sound_init(bool musicEnabled, bool soundEnabled) {
     if (!gLockReady) { SOUND_LOCK_INIT(&gLock); gLockReady = true; }
     gGeneration++;
-
     gMusicEnabled = musicEnabled;
     gSoundEnabled = soundEnabled;
+    // gMuted is deliberately NOT reset: it belongs to the host, and a session
+    // restarted while the host is muted should stay muted.
     JRandom_initRandom(&gRandom);
     gLastMusic = currentTimeMillis() + 60000LL;
     gOutPos = CHUNK;
     gMusicPending = 0;
     gMusicLoadInFlight = 0;
-
     gBackendOk = (AudioBackend_init(fillCallback) == 0);
     fprintf(stderr, "[mc] audio backend %s (music=%d sound=%d)\n",
             gBackendOk ? "opened" : "FAILED", musicEnabled, soundEnabled);
@@ -299,10 +306,8 @@ void Sound_init(bool musicEnabled, bool soundEnabled) {
 void Sound_shutdown(void) {
     gGeneration++;              // discard any in-flight music decode
     gMusicPending = 0;
-
     if (gBackendOk) AudioBackend_shutdown();
     gBackendOk = false;
-
     // Voices reference clips we are about to free. Clear them under the lock so
     // a callback still draining cannot read a freed clip.
     if (gLockReady) SOUND_LOCK(&gLock);
@@ -322,7 +327,6 @@ void Sound_shutdown(void) {
     gListenerX = gListenerY = gListenerZ = gListenerYaw = 0.0f;
     gOutPos = CHUNK;
     if (gLockReady) SOUND_UNLOCK(&gLock);
-
     for (int i = 0; i < gSfxCacheCount; ++i) free(gSfxCache[i].data);
     gSfxCacheCount = 0;
     gMusicLoadInFlight = 0;
@@ -333,6 +337,14 @@ void Sound_setEnabled(bool music, bool sound) {
     gSoundEnabled = sound;
 }
 
+// Output gain only. Streams keep playing silently, so position survives.
+// This is what a host pause/uncapture should use — NOT Sound_setEnabled.
+void Sound_setMuted(bool muted) {
+    gMuted = muted;
+}
+
+// Hard stop: drops the streams outright and delays the next track. Use for a
+// session teardown, not for a mute — the position is lost.
 void Sound_stopAll(void) {
     if (!gBackendOk || !gLockReady) return;
     SOUND_LOCK(&gLock);
@@ -349,7 +361,7 @@ void Sound_stopAll(void) {
         gVoices[i].source = NULL;
     }
     gOutPos = CHUNK;                            // force a fresh, silent chunk
-    gLastMusic = currentTimeMillis() + 5000LL;  // resume shortly after un-mute
+    gLastMusic = currentTimeMillis() + 5000LL;  // next track shortly after
     gMusicPending = 0;
     SOUND_UNLOCK(&gLock);
 }
@@ -402,11 +414,9 @@ static void play(const char* name, float volume, float pitch,
     int variant = 1 + JRandom_nextIntN(&gRandom, STEP_VARIANT_COUNT);
     char rel[MC_PATH_MAX];
     snprintf(rel, sizeof rel, "resources/sound/step/%s%d.ogg", name + 5, variant);
-
     // resolve against the module's resource root, not the host process CWD
     char path[MC_PATH_MAX];
     Paths_resource(rel, path, sizeof path);
-
     const SfxClip* clip = loadSfx(path);
     if (!clip) return;
 
@@ -455,7 +465,6 @@ static void runMusicLoad(void) {
         gMusicLoadInFlight = 0;
         return;
     }
-
     if (channels == 1) {
         short* stereo = (short*)malloc((size_t)frames * 2 * sizeof(short));
         if (!stereo) { free(output); gMusicLoadInFlight = 0; return; }
@@ -463,7 +472,6 @@ static void runMusicLoad(void) {
         free(output);
         output = stereo;
     }
-
     // the session may have ended while we were decoding
     if (gen != gGeneration) { free(output); gMusicLoadInFlight = 0; return; }
 
@@ -526,7 +534,8 @@ static void startRandomMusicTrack(void) {
 }
 
 // runs whatever the music option says; a track started with music off is
-// dropped by the mixer
+// dropped by the mixer. A host mute does NOT gate this, so tracks keep
+// scheduling and advancing silently.
 void Sound_tickMusic(void) {
     if (!gBackendOk || !gMusicEnabled) return;
     long long now = currentTimeMillis();
