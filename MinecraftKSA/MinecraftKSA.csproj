@@ -1,4 +1,5 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
+
 	<PropertyGroup>
 		<TargetFramework>net10.0</TargetFramework>
 		<AssemblyName>MinecraftKSA</AssemblyName>
@@ -9,60 +10,111 @@
 		<PlatformTarget>x64</PlatformTarget>
 		<NoWarn>$(NoWarn);PatchHelperExperimental</NoWarn>
 	</PropertyGroup>
+
 	<ItemGroup>
 		<Compile Remove="Class1.cs" />
 	</ItemGroup>
+
+	<!-- SolutionDir is only defined when building through a .sln. Under
+       `dotnet build` on the csproj it's empty, so derive it from the project
+       directory. NormalizePath collapses the \.. so downstream concatenation
+       can't produce a literal "MinecraftKSA.." segment. -->
 	<PropertyGroup Condition="'$(SolutionDir)' == '' Or '$(SolutionDir)' == '*Undefined*'">
-		<SolutionDir>$(MSBuildProjectDirectory)\..\</SolutionDir>
+		<SolutionDir>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)\..'))</SolutionDir>
 	</PropertyGroup>
+
 	<PropertyGroup>
-		<KsaDir Condition="'$(KsaDir)' == ''">C:\Program Files\Kitten Space Agency\</KsaDir>
+		<!-- Every directory property ends in a separator. Without it,
+         "$(McPartsDir)**\*" becomes "parts**\*", MSBuild treats it as a literal
+         filename instead of a glob, and the copy fails with MSB3021/MSB3541.
+         Same failure mode as "$(KsaDir)KSA.dll" -> "AgencyKSA.dll". -->
+		<SolutionDir>$([MSBuild]::EnsureTrailingSlash('$(SolutionDir)'))</SolutionDir>
+
+		<KsaDir Condition="'$(KsaDir)' == ''">C:\Program Files\Kitten Space Agency</KsaDir>
+		<KsaDir>$([MSBuild]::EnsureTrailingSlash('$(KsaDir)'))</KsaDir>
+
+		<!-- Repo root, one level up. parts\ and the LICENSE both live here. -->
+		<McRepoRoot>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)\..'))</McRepoRoot>
+		<McPartsDir Condition="'$(McPartsDir)' == ''">$(McRepoRoot)\parts</McPartsDir>
+		<McPartsDir>$([MSBuild]::EnsureTrailingSlash('$(McPartsDir)'))</McPartsDir>
+
+		<!-- CMake's MC_CS_PAYLOAD_DIR writes to <repo>/MinecraftKSA/minecraft,
+         i.e. INSIDE this project directory. Prefer that; fall back to a
+         solution-level minecraft\ folder for other layouts. -->
+		<McNativeDir Condition="'$(McNativeDir)' == '' And Exists('$(MSBuildProjectDirectory)\minecraft')">$(MSBuildProjectDirectory)\minecraft</McNativeDir>
+		<McNativeDir Condition="'$(McNativeDir)' == ''">$(SolutionDir)minecraft</McNativeDir>
+		<McNativeDir>$([MSBuild]::EnsureTrailingSlash('$(McNativeDir)'))</McNativeDir>
 	</PropertyGroup>
-	<PropertyGroup>
-		<McNativeDir>$(SolutionDir)minecraft\</McNativeDir>
-		<!-- One level up from the project directory, i.e. the repo root.
-	     Derived from MSBuildProjectDirectory rather than SolutionDir so it
-	     resolves identically under `dotnet build` and Visual Studio. -->
-		<McPartsDir Condition="'$(McPartsDir)' == ''">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)\..\parts'))\</McPartsDir>
-	</PropertyGroup>
+
+	<!-- Fail loudly on a bad KsaDir instead of emitting ~180 CS0246s. -->
+	<Target Name="CheckKsaReferences" BeforeTargets="ResolveAssemblyReferences">
+		<Message Importance="high" Text="MinecraftKSA KSA dir: $(KsaDir)" />
+		<Error Condition="!Exists('$(KsaDir)KSA.dll')"
+			   Text="KSA.dll not found at '$(KsaDir)KSA.dll'. Set -p:KsaDir=&quot;C:\path\to\Kitten Space Agency&quot;." />
+	</Target>
+
 	<ItemGroup>
 		<None Include="$(McNativeDir)**\*"
 			  Link="%(RecursiveDir)%(Filename)%(Extension)"
 			  CopyToOutputDirectory="PreserveNewest"
 			  Visible="false" />
 	</ItemGroup>
+
 	<!-- parts\ holds the binary assets: Meshes\, Textures\. Same flattening as
-     minecraft, so parts\Meshes\X.glb -> output\Meshes\X.glb, which is what
-     the asset XML's Path attributes expect. -->
+       minecraft, so parts\Meshes\X.glb -> output\Meshes\X.glb, which is what
+       the asset XML's Path attributes expect. -->
 	<ItemGroup>
 		<None Include="$(McPartsDir)**\*"
 			  Link="%(RecursiveDir)%(Filename)%(Extension)"
 			  CopyToOutputDirectory="PreserveNewest"
 			  Visible="false" />
 	</ItemGroup>
+
+	<!-- The license sits beside parts\, at the repo root. Link is required:
+       without it the ..\ relative path would copy outside the output. -->
+	<ItemGroup>
+		<McLicenseFile Include="$(McRepoRoot)\LICENSE*;$(McRepoRoot)\COPYING*" />
+		<None Include="@(McLicenseFile)"
+			  Link="%(Filename)%(Extension)"
+			  CopyToOutputDirectory="PreserveNewest"
+			  Visible="false" />
+	</ItemGroup>
+
 	<Target Name="CheckMinecraftPayload" BeforeTargets="Build">
+		<Message Importance="high" Text="MinecraftKSA native dir: $(McNativeDir)" />
 		<Warning Condition="!Exists('$(McNativeDir)mcclassic.dll')"
-				 Text="mcclassic.dll not found in '$(McNativeDir)'. The C project output needs to be available here." />
+				 Text="mcclassic.dll not found in '$(McNativeDir)'. Build the C project first." />
 	</Target>
+
 	<Target Name="CheckModParts" BeforeTargets="Build">
 		<Message Importance="high" Text="MinecraftKSA parts dir: $(McPartsDir)" />
 		<Warning Condition="!Exists('$(McPartsDir)')"
 				 Text="Parts folder '$(McPartsDir)' not found - the monitor meshes and textures will not be copied." />
 	</Target>
+
+	<Target Name="CheckModLicense" BeforeTargets="Build">
+		<Message Importance="high" Text="MinecraftKSA license: @(McLicenseFile)" Condition="'@(McLicenseFile)' != ''" />
+		<Warning Condition="'@(McLicenseFile)' == ''"
+				 Text="No LICENSE or COPYING file found in '$(McRepoRoot)' - it will not be copied to the output." />
+	</Target>
+
 	<ItemGroup>
 		<PackageReference Include="StarMap.API" Version="0.5.4" />
 		<PackageReference Include="Lib.Harmony" Version="2.4.3" ExcludeAssets="runtime" />
 	</ItemGroup>
+
 	<!-- Keep these wildcards. The AddTexture/StagingPool McTexture needs
-   Brutal.Vulkan, Brutal.Vulkan.Abstractions, Planet.Render.Core, etc. -->
+       Brutal.Vulkan, Brutal.Vulkan.Abstractions, Planet.Render.Core, etc. -->
 	<ItemGroup>
-		<Reference Include="$(KsaDir)KSA.dll"      Private="false" />
+		<Reference Include="$(KsaDir)KSA.dll" Private="false" />
 		<Reference Include="$(KsaDir)Brutal.*.dll" Private="false" />
 		<Reference Include="$(KsaDir)Planet.*.dll" Private="false" />
 	</ItemGroup>
+
 	<ItemGroup>
 		<None Include="mod.toml" Condition="Exists('mod.toml')" CopyToOutputDirectory="PreserveNewest" />
 		<!-- Lives beside the csproj, not in parts\. -->
 		<None Include="McMonitorAssets.xml" Condition="Exists('McMonitorAssets.xml')" CopyToOutputDirectory="PreserveNewest" />
 	</ItemGroup>
+
 </Project>
