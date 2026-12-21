@@ -44,8 +44,9 @@ internal static class McMonitorPart
 
     /// Point-light brightness for part screens. Deliberately much higher than
     /// the free-screen default (0.25) — a monitor is a lit panel in a cockpit,
-    /// not a floating display. Only seeds NEW proxies in SyncOne.
-    private const float DefaultLightIntensity = 5f;
+    /// not a floating display. Seeds NEW proxies in SyncOne, and is the value
+    /// Screen.ResetLight restores. Internal so McWorldScreen can read it.
+    internal const float DefaultLightIntensity = 5f;
 
     // ================= keyed geometry cache =================
 
@@ -164,7 +165,7 @@ internal static class McMonitorPart
     }
 
     /// Resolves the screen subpart, records its mesh on the proxy, and builds
-    /// the cache entry if missing. Called from McWorldScreen.OnFrame so drawing
+    /// the cache entry if missing. Called from McWorldScreen.Tick so drawing
     /// and the light frame don't wait for the first hover. NOT gated on
     /// Screen.Enabled — the light frame needs the cache even when the screen
     /// is off.
@@ -406,9 +407,8 @@ internal static class McMonitorPart
 
         ImGui.SeparatorText((ImString)"Minecraft");
 
-        // Screen: texture + interaction + (if LightOn) the light. Disabling
-        // releases capture and hover first, otherwise the mouse would stay
-        // owned by a dead panel.
+        // Screen: texture + interaction. Disabling releases capture and hover
+        // first, otherwise the mouse would stay owned by a dead panel.
         if (ImGui.MenuItem((ImString)"Screen enabled", (ImString)string.Empty, s.Enabled))
         {
             s.Enabled = !s.Enabled;
@@ -417,7 +417,7 @@ internal static class McMonitorPart
 
         // Capture: whether clicking locks the mouse into first-person control.
         // Off keeps the screen interactive — cursor, GUI clicks, keys — but it
-        // never engages.
+        // never engages, and never auto-resumes.
         if (ImGui.MenuItem((ImString)"Capture allowed", (ImString)string.Empty, s.CaptureAllowed))
             s.CaptureAllowed = !s.CaptureAllowed;
 

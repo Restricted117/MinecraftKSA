@@ -228,8 +228,8 @@ internal static unsafe class McWorldScreen
     private static bool _forwarding;
 
     /// Physical Escape state, so it can be forwarded on edges only. ImGui's
-    /// IsKeyPressed defaults to repeat = true, and Escape is a toggle in
-    /// Minecraft — repeating it flaps the pause menu while it's held.
+    /// IsKeyPressed defaults to repeat = true, and Escape toggles the pause
+    /// menu — repeating it flaps the menu while the key is held.
     private static bool _escDown;
 
     /// Armed by a Play-plate click, consumed once the game is actually grabbed.
@@ -242,10 +242,33 @@ internal static unsafe class McWorldScreen
     /// the case where the game opens in a menu instead of grabbed.
     private const int PendingCaptureWindow = 180;
 
-    /// Panel to re-capture when the game re-grabs — set when a release was
-    /// caused by the pause menu opening, so Return to Game / Esc-again puts you
-    /// back where you were. No frame budget: browsing options can take a while.
+    /// Panel to re-capture when the game re-grabs. Set when a release was
+    /// caused by the pause menu opening, and re-armed by a click on the panel
+    /// while a menu is up. No frame budget — browsing options can take a while.
     private static Screen? _resumeOnGrab;
+
+    /// One-shot: forces the Screens tab on the spawner's first frame, after
+    /// which ImGui's own tab memory takes over.
+    private static bool _tabsInitialised;
+
+    /// Hover read-out on the screen list. #39FF14 for the text, and a low-alpha
+    /// wash of the same hue behind the whole row so it reads as one green band
+    /// without the label losing contrast against its own background.
+    private static readonly float4 NeonGreen = new float4(0.224f, 1f, 0.078f, 1f);
+    private static readonly float4 NeonRowWash = new float4(0.224f, 1f, 0.078f, 0.20f);
+
+    // Button palettes. Additive actions are green, destructive / reset actions
+    // are red, so intent reads before the label does. Text is forced near-white
+    // on both so the label stays legible against the saturated fill.
+    private static readonly float4 GreenIdle = new float4(0.145f, 0.560f, 0.255f, 1f);
+    private static readonly float4 GreenHover = new float4(0.190f, 0.700f, 0.320f, 1f);
+    private static readonly float4 GreenActive = new float4(0.110f, 0.450f, 0.200f, 1f);
+
+    private static readonly float4 RedIdle = new float4(0.640f, 0.145f, 0.145f, 1f);
+    private static readonly float4 RedHover = new float4(0.800f, 0.200f, 0.180f, 1f);
+    private static readonly float4 RedActive = new float4(0.510f, 0.105f, 0.105f, 1f);
+
+    private static readonly float4 ButtonLabel = new float4(0.98f, 0.98f, 0.98f, 1f);
 
     private static McTexture? _plateNormal, _plateHover;
 
@@ -712,6 +735,7 @@ internal static unsafe class McWorldScreen
         _pendingCapture = null;
         _resumeOnGrab = null;
         _escDown = false;
+        _tabsInitialised = false;
         _noSignalValid = false;
         _noSignalTried = false;
         _renderer = null;
@@ -1216,6 +1240,14 @@ internal static unsafe class McWorldScreen
         if (ui) { StopForwarding(); Status = "ImGui owns the mouse"; return; }
 
         game.Enqueue(new McInput(McInput.Cursor, 0, 0, bestU * _texW, (1f - bestV) * _texH));
+
+        // A click on the panel while the game is in a menu is a "return to
+        // game" click. The menu consumes it, so no fresh click edge survives
+        // to capture with — arm the resume and let the grab rising edge do the
+        // capture. Without this, clicking off-panel first (which clears the
+        // arm above) left the screen permanently uncaptured.
+        if (!gameGrab && best.CaptureAllowed && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+            _resumeOnGrab = best;
 
         // Capture only when the screen allows it. When it doesn't, the click
         // falls through to the normal forwarding below, so the screen stays
@@ -1758,97 +1790,83 @@ internal static unsafe class McWorldScreen
         return changed;
     }
 
+    /// Four colours so the label stays near-white on the saturated fill
+    /// regardless of the host console theme. Always pair with PopButtonPalette.
+    private static void PushButtonPalette(in float4 idle, in float4 hover, in float4 active)
+    {
+        ImGui.PushStyleColor(ImGuiCol.Button, idle);
+        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, hover);
+        ImGui.PushStyleColor(ImGuiCol.ButtonActive, active);
+        ImGui.PushStyleColor(ImGuiCol.Text, ButtonLabel);
+    }
+
+    private static void PopButtonPalette() => ImGui.PopStyleColor(4);
+
+    private static void PushGreenButton() => PushButtonPalette(GreenIdle, GreenHover, GreenActive);
+    private static void PushRedButton() => PushButtonPalette(RedIdle, RedHover, RedActive);
+
+    /// Centre a window on the main viewport the first time it appears, and
+    /// keep its default height inside the screen so a tall panel can't open
+    /// with its footer off the bottom.
+    private static void PlaceFirstUse(float width, float height)
+    {
+        float2 screen = float2.Unpack(Program.GetWindow().Size);
+        float h = MathF.Min(height, MathF.Max(320f, screen.Y - 80f));
+        ImGui.SetNextWindowSize(new float2(width, h), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowPos(ImGui.GetMainViewport().Pos + screen * 0.5f,
+                               ImGuiCond.FirstUseEver,
+                               new float2?(new float2(0.5f, 0.5f)));
+    }
+
     public static void DrawSettingsWindow()
     {
         if (!SettingsOpen) return;
 
-        ImGui.SetNextWindowSize(new float2(460, 960), ImGuiCond.FirstUseEver);
+        PlaceFirstUse(480f, 900f);
         if (!ImGui.Begin((ImString)"Screen Spawner", ref SettingsOpen, ImGuiWindowFlags.None))
-        { ImGui.End(); return; }
-
-        // ---- display mode -------------------------------------------------
-        ImGui.SeparatorText((ImString)"Display");
-
-        if (ImGui.RadioButton((ImString)"In-world screens", WorldOn))
-            RequestDisplay?.Invoke(McDisplayMode.World);
-        ImGui.SameLine();
-        if (ImGui.RadioButton((ImString)"ImGui window", !WorldOn))
-            RequestDisplay?.Invoke(McDisplayMode.Window);
-
-        // ---- shared game output -------------------------------------------
-        ImGui.SeparatorText((ImString)"Game output");
-
-        bool playing = McDebug.Texture;
-        if (ImGui.Button((ImString)(playing ? "Stop" : "Play")))
         {
-            if (playing) McDebug.Texture = false;
-            else RequestPlay?.Invoke();
+            ImGui.End();
+            return;
         }
-        ImGui.SameLine();
-        ImGui.Text((ImString)(playing ? "running" : "stopped"));
 
-        if (Game is not { } game)
+        if (ImGui.BeginTabBar((ImString)"SpawnerTabs"))
         {
-            ImGui.Text((ImString)"no session");
-        }
-        else
-        {
-            if (!_pendingInit)
+            var screensFlags = _tabsInitialised
+                ? ImGuiTabItemFlags.None
+                : ImGuiTabItemFlags.SetSelected;
+            _tabsInitialised = true;
+
+            if (ImGui.BeginTabItem((ImString)"Screens", flags: screensFlags))
             {
-                _pendingW = game.Width;
-                _pendingH = game.Height;
-                _pendingInit = true;
+                DrawScreensTab();
+                ImGui.EndTabItem();
             }
-
-            int pw = _pendingW, ph = _pendingH;
-            ImGui.SetNextItemWidth(180f);
-            if (ImGui.SliderInt((ImString)"Width", ref pw,
-                    McGameThread.MinWidth, McGameThread.MaxWidth)) _pendingW = pw;
-
-            ImGui.SetNextItemWidth(180f);
-            if (ImGui.SliderInt((ImString)"Height", ref ph,
-                    McGameThread.MinHeight, McGameThread.MaxHeight)) _pendingH = ph;
-
-            bool dirty = _pendingW != game.Width || _pendingH != game.Height;
-            if (!dirty) ImGui.BeginDisabled();
-            if (ImGui.Button((ImString)"Apply Resolution") && dirty)
-                game.RequestResize(_pendingW, _pendingH);
-            if (!dirty) ImGui.EndDisabled();
-
-            ImGui.SameLine();
-            if (ImGui.Button((ImString)"Default Resolution"))
+            if (ImGui.BeginTabItem((ImString)"Settings"))
             {
-                _pendingW = McGameThread.DefaultWidth;
-                _pendingH = McGameThread.DefaultHeight;
-                game.RequestResize(_pendingW, _pendingH);
+                DrawSettingsTab();
+                ImGui.EndTabItem();
             }
-
-            ImGui.Text((ImString)$"active {game.Width}x{game.Height}");
-
-            int fps = game.TargetFps;
-            ImGui.SetNextItemWidth(180f);
-            if (ImGui.SliderInt((ImString)"FPS Limit", ref fps,
-                    McGameThread.MinFps, McGameThread.MaxFps, (ImString)"%d"))
-                game.TargetFps = fps;
+            ImGui.EndTabBar();
         }
 
-        // ---- active screens ------------------------------------------------
+        ImGui.End();
+    }
+
+    private static void DrawScreensTab()
+    {
         ImGui.SeparatorText((ImString)$"Active screens ({Instances.Count})###activescreens");
-
-        bool follow = McMonitorPart.FollowParts;
-        if (ImGui.Checkbox((ImString)"Monitor parts", ref follow))
-            McMonitorPart.FollowParts = follow;
-        ImGui.TextWrapped((ImString)"Part screens draw their own mesh, unlit. " +
-                                    $"{_partMeshes.Count} mesh buffer(s) cached.");
 
         Vehicle? host = Program.ControlledVehicle;
         bool canAdd = host is not null and not KittenEva;
+
         if (!canAdd) ImGui.BeginDisabled();
+        PushGreenButton();
         if (ImGui.Button((ImString)"Add free screen") && canAdd)
         {
             Instances.Add(new Screen { Name = $"Screen {Instances.Count + 1}", HostVehicle = host });
             SelectedIndex = Instances.Count - 1;
         }
+        PopButtonPalette();
         if (!canAdd) ImGui.EndDisabled();
 
         ImGui.SameLine();
@@ -1870,69 +1888,94 @@ internal static unsafe class McWorldScreen
                 ? "EVA: monitors cannot be placed on a suit"
                 : "no controlled vehicle"));
 
-        int deleteAt = -1;
-        float deleteCol = MathF.Max(220f, ImGui.GetWindowWidth() - 80f);
-        for (int i = 0; i < Instances.Count; i++)
+        if (ImGui.BeginTable((ImString)"ScreenTable", 5,
+                ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.Resizable))
         {
-            var s = Instances[i];
-            ImGui.PushID(s.Id);
+            ImGui.TableSetupColumn((ImString)"Name");
+            ImGui.TableSetupColumn((ImString)"Type");
+            ImGui.TableSetupColumn((ImString)"Host");
+            ImGui.TableSetupColumn((ImString)"State");
+            ImGui.TableSetupColumn((ImString)"", ImGuiTableColumnFlags.WidthFixed, 72f);
+            ImGui.TableHeadersRow();
 
-            string label = s.HitOnly ? $"{s.Name} [part]" : s.Name;
-            if (s.HostVehicle is { } hv) label += $" @ {hv.Id}";
-            if (!s.HitOnly && s.CurvatureDeg > 0)
+            uint rowWash = ImGui.ColorConvertFloat4ToU32(NeonRowWash);
+
+            int deleteAt = -1;
+            for (int i = 0; i < Instances.Count; i++)
             {
-                string ax = s.Bend switch
+                var s = Instances[i];
+                ImGui.PushID(s.Id);
+                ImGui.TableNextRow();
+
+                if (s.Hovered)
                 {
-                    BendAxis.X => "X",
-                    BendAxis.Both => "XY",
-                    _ => "Y",
-                };
-                label += $" ~{ax}{(s.Convex ? " cvx" : " ccv")}";
+                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, rowWash);
+                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, rowWash);
+                    ImGui.PushStyleColor(ImGuiCol.Text, NeonGreen);
+                }
+
+                ImGui.TableNextColumn();
+                string name = s.Name;
+                if (!s.HitOnly && s.CurvatureDeg > 0)
+                {
+                    string ax = s.Bend switch
+                    {
+                        BendAxis.X => "X",
+                        BendAxis.Both => "XY",
+                        _ => "Y",
+                    };
+                    name += $" ~{ax}{(s.Convex ? " cvx" : " ccv")}";
+                }
+                ImGui.SetNextItemAllowOverlap();
+                if (ImGui.Selectable((ImString)name, i == SelectedIndex,
+                        ImGuiSelectableFlags.SpanAllColumns))
+                    SelectedIndex = i;
+
+                ImGui.TableNextColumn();
+                ImGui.Text((ImString)(s.HitOnly ? "part"
+                    : s.Anchor == AnchorMode.Billboard ? "billboard" : "anchored"));
+
+                ImGui.TableNextColumn();
+                ImGui.Text((ImString)(s.HostVehicle is { } hv ? hv.Id : "-"));
+
+                ImGui.TableNextColumn();
+                ImGui.Text((ImString)(s.Enabled ? "on" : "off"));
+
+                ImGui.TableNextColumn();
+                if (!s.FromPart)
+                {
+                    PushRedButton();
+                    if (ImGui.Button((ImString)"Delete")) deleteAt = i;
+                    PopButtonPalette();
+                }
+
+                if (s.Hovered) ImGui.PopStyleColor();
+
+                ImGui.PopID();
             }
-            if (!s.Enabled) label += " (off)";
-            if (s.Hovered) label += " *";
 
-            float2? labelSize = new float2(ImGui.CalcTextSize((ImString)label).X, 0f);
-            ImGui.SetNextItemAllowOverlap();
-            if (ImGui.Selectable((ImString)label, i == SelectedIndex, size: labelSize))
-                SelectedIndex = i;
+            ImGui.EndTable();
 
-            if (!s.FromPart)
+            if (deleteAt >= 0)
             {
-                ImGui.SameLine(deleteCol);
-                if (ImGui.Button((ImString)"Delete")) deleteAt = i;
+                OnScreenRemoved(Instances[deleteAt]);
+                Instances.RemoveAt(deleteAt);
+                if (SelectedIndex >= Instances.Count) SelectedIndex = Instances.Count - 1;
+                if (SelectedIndex < 0) SelectedIndex = 0;
             }
-
-            ImGui.PopID();
-        }
-
-        if (deleteAt >= 0)
-        {
-            OnScreenRemoved(Instances[deleteAt]);
-            Instances.RemoveAt(deleteAt);
-            if (SelectedIndex >= Instances.Count) SelectedIndex = Instances.Count - 1;
-            if (SelectedIndex < 0) SelectedIndex = 0;
         }
 
         var sel = Selected;
         if (sel is null)
         {
             ImGui.Text((ImString)"no screens - Add free screen, or place a monitor part");
-            ImGui.End();
             return;
         }
 
-        // ---- selected screen ------------------------------------------------
-        ImGui.SeparatorText((ImString)$"Editing: {sel.Name}  ({sel.DistanceM:F0} m)###editing");
+        ImGui.SeparatorText((ImString)$"Editing: {sel.Name}");
 
         if (sel.HitOnly)
         {
-            ImGui.TextWrapped((ImString)"Monitor part. Geometry, size and placement come " +
-                                        "from the part; interaction and the light live here.");
-            ImGui.Text((ImString)$"mesh: {sel.PartScreenMesh?.Id ?? "(unresolved)"}");
-            ImGui.Text((ImString)$"hovered: {sel.Hovered}   uv: ({sel.U:F3}, {sel.V:F3})");
-            ImGui.Text((ImString)$"cache: {McMonitorPart.HitStatus}");
-
             bool pen = sel.Enabled;
             if (ImGui.Checkbox((ImString)"Screen enabled", ref pen))
             {
@@ -1950,7 +1993,6 @@ internal static unsafe class McWorldScreen
             if (NumberInputFree("Light intensity", ref pli, 0f, 0.02f, "%.2f"))
                 sel.LightIntensity = pli;
 
-            ImGui.End();
             return;
         }
 
@@ -2010,137 +2052,243 @@ internal static unsafe class McWorldScreen
             }
         }
 
-        // ---- IVA presets ---------------------------------------------------
+
+        if (ImGui.TreeNode((ImString)"Transform"))
+        {
+            float w = sel.WidthMeters, h = sel.HeightMeters;
+            if (NumberInput("Width (m)", ref w, 0.1f, 20f, 0.02f, "%.2f")) sel.WidthMeters = w;
+            if (NumberInput("Height (m)", ref h, 0.1f, 20f, 0.02f, "%.2f")) sel.HeightMeters = h;
+
+            float ox = sel.OffsetX, oy = sel.OffsetY, oz = sel.OffsetZ;
+            if (NumberInput("Offset X", ref ox, -20f, 20f, 0.02f, "%.3f")) sel.OffsetX = ox;
+            if (NumberInput("Offset Y", ref oy, -20f, 20f, 0.02f, "%.3f")) sel.OffsetY = oy;
+            if (NumberInput("Offset Z", ref oz, -20f, 20f, 0.02f, "%.3f")) sel.OffsetZ = oz;
+
+            float rx = sel.RotXDeg, ry = sel.RotYDeg, rz = sel.RotZDeg;
+            if (NumberInput("Rot X", ref rx, -180f, 180f, 0.25f, "%.1f")) sel.RotXDeg = rx;
+            if (NumberInput("Rot Y", ref ry, -180f, 180f, 0.25f, "%.1f")) sel.RotYDeg = ry;
+            if (NumberInput("Rot Z", ref rz, -180f, 180f, 0.25f, "%.1f")) sel.RotZDeg = rz;
+
+            PushRedButton();
+            if (ImGui.Button((ImString)"Reset placement"))
+            {
+                sel.OffsetX = 0f; sel.OffsetY = 3f; sel.OffsetZ = 0f;
+                sel.RotXDeg = sel.RotYDeg = sel.RotZDeg = 0f;
+                sel.WidthMeters = 2f; sel.HeightMeters = 1.125f;
+                sel.CurvatureDeg = 0; sel.Convex = false; sel.Bend = BendAxis.Y;
+                sel.LightIntensity = 0.25f;
+                sel.LightOn = true;
+            }
+            PopButtonPalette();
+
+            ImGui.TreePop();
+        }
+
+
         CollectMk1Pods(sel.HostVehicle);
         if (_pods.Count > 0)
         {
-            ImGui.SeparatorText((ImString)"IVA screen presets");
-
-            int podIdx = ResolvePodIndex(sel);
-            Part pod = _pods[podIdx];
-
-            if (_pods.Count > 1)
+            if (ImGui.TreeNode((ImString)"IVA screen presets"))
             {
-                if (ImGui.BeginCombo((ImString)"Target pod", (ImString)PartLabel(pod)))
+                int podIdx = ResolvePodIndex(sel);
+                Part pod = _pods[podIdx];
+
+                if (_pods.Count > 1)
                 {
-                    for (int i = 0; i < _pods.Count; i++)
+                    if (ImGui.BeginCombo((ImString)"Target pod", (ImString)PartLabel(pod)))
                     {
-                        ImGui.PushID(i);
-                        if (ImGui.Selectable((ImString)PartLabel(_pods[i]), i == podIdx))
-                            sel.IvaPodInstanceId = _pods[i].InstanceId;
-                        ImGui.PopID();
+                        for (int i = 0; i < _pods.Count; i++)
+                        {
+                            ImGui.PushID(i);
+                            if (ImGui.Selectable((ImString)PartLabel(_pods[i]), i == podIdx))
+                                sel.IvaPodInstanceId = _pods[i].InstanceId;
+                            ImGui.PopID();
+                        }
+                        ImGui.EndCombo();
                     }
-                    ImGui.EndCombo();
+                    ImGui.Text((ImString)$"{_pods.Count} Mk1 pods on this vessel");
                 }
-                ImGui.Text((ImString)$"{_pods.Count} Mk1 pods on this vessel");
-            }
-            else
-            {
-                ImGui.Text((ImString)$"pod: {PartLabel(pod)}");
-            }
+                else
+                {
+                    ImGui.Text((ImString)$"pod: {PartLabel(pod)}");
+                }
 
-            if (ImGui.Button((ImString)"left")) ApplyIva(sel, pod, IvaLeft);
-            ImGui.SameLine();
-            if (ImGui.Button((ImString)"right")) ApplyIva(sel, pod, IvaRight);
-            ImGui.SameLine();
-            if (ImGui.Button((ImString)"center")) ApplyIva(sel, pod, IvaCenter);
+                if (ImGui.Button((ImString)"left")) ApplyIva(sel, pod, IvaLeft);
+                ImGui.SameLine();
+                if (ImGui.Button((ImString)"right")) ApplyIva(sel, pod, IvaRight);
+                ImGui.SameLine();
+                if (ImGui.Button((ImString)"center")) ApplyIva(sel, pod, IvaCenter);
 
-            // No SameLine: this one starts a new row.
-            if (ImGui.Button((ImString)"center ultra wide curved"))
-                ApplyIva(sel, pod, IvaCenterUltraWideCurved);
+                if (ImGui.Button((ImString)"center ultra wide curved"))
+                    ApplyIva(sel, pod, IvaCenterUltraWideCurved);
+
+                ImGui.TreePop();
+            }
         }
 
-        float w = sel.WidthMeters, h = sel.HeightMeters;
-        if (NumberInput("Width (m)", ref w, 0.1f, 20f, 0.02f, "%.2f")) sel.WidthMeters = w;
-        if (NumberInput("Height (m)", ref h, 0.1f, 20f, 0.02f, "%.2f")) sel.HeightMeters = h;
-
-        float ox = sel.OffsetX, oy = sel.OffsetY, oz = sel.OffsetZ;
-        if (NumberInput("Offset X", ref ox, -20f, 20f, 0.02f, "%.3f")) sel.OffsetX = ox;
-        if (NumberInput("Offset Y", ref oy, -20f, 20f, 0.02f, "%.3f")) sel.OffsetY = oy;
-        if (NumberInput("Offset Z", ref oz, -20f, 20f, 0.02f, "%.3f")) sel.OffsetZ = oz;
-
-        float rx = sel.RotXDeg, ry = sel.RotYDeg, rz = sel.RotZDeg;
-        if (NumberInput("Rot X", ref rx, -180f, 180f, 0.25f, "%.1f")) sel.RotXDeg = rx;
-        if (NumberInput("Rot Y", ref ry, -180f, 180f, 0.25f, "%.1f")) sel.RotYDeg = ry;
-        if (NumberInput("Rot Z", ref rz, -180f, 180f, 0.25f, "%.1f")) sel.RotZDeg = rz;
-
-        // ---- curvature ------------------------------------------------------
-        ImGui.SeparatorText((ImString)"Curvature");
-
-        if (ImGui.RadioButton((ImString)"Y axis", sel.Bend == BendAxis.Y))
-            sel.Bend = BendAxis.Y;
-        ImGui.SameLine();
-        if (ImGui.RadioButton((ImString)"X axis", sel.Bend == BendAxis.X))
-            sel.Bend = BendAxis.X;
-        ImGui.SameLine();
-        if (ImGui.RadioButton((ImString)"Both", sel.Bend == BendAxis.Both))
+        if (!sel.HitOnly)
         {
-            sel.Bend = BendAxis.Both;
-            if (sel.CurvatureDeg > MaxArcBoth) sel.CurvatureDeg = MaxArcBoth;
+            if (ImGui.TreeNode((ImString)"Curvature"))
+            {
+                if (ImGui.RadioButton((ImString)"Y axis", sel.Bend == BendAxis.Y))
+                    sel.Bend = BendAxis.Y;
+                ImGui.SameLine();
+                if (ImGui.RadioButton((ImString)"X axis", sel.Bend == BendAxis.X))
+                    sel.Bend = BendAxis.X;
+                ImGui.SameLine();
+                if (ImGui.RadioButton((ImString)"Both", sel.Bend == BendAxis.Both))
+                {
+                    sel.Bend = BendAxis.Both;
+                    if (sel.CurvatureDeg > MaxArcBoth) sel.CurvatureDeg = MaxArcBoth;
+                }
+
+                ImGui.Text((ImString)(sel.Bend switch
+                {
+                    BendAxis.X => "bends across the height",
+                    BendAxis.Both => "dome - bends across both",
+                    _ => "bends across the width",
+                }));
+
+                int maxArc = MaxArcFor(sel.Bend);
+                float cd = sel.CurvatureDeg;
+                if (NumberInput("Arc (deg)", ref cd, 0f, maxArc, 0.5f, "%.0f"))
+                    sel.CurvatureDeg = Math.Clamp((int)MathF.Round(cd), 0, maxArc);
+
+                bool cvx = sel.Convex;
+                if (ImGui.Checkbox((ImString)"Convex (centre toward you)", ref cvx)) sel.Convex = cvx;
+
+                if (sel.CurvatureDeg > 0)
+                {
+                    float f = ChordFraction(sel.CurvatureDeg);
+                    float cw = sel.Bend == BendAxis.X ? sel.WidthMeters : f * sel.WidthMeters;
+                    float ch = sel.Bend == BendAxis.Y ? sel.HeightMeters : f * sel.HeightMeters;
+                    ImGui.Text((ImString)$"chord {cw:F2} x {ch:F2} m");
+                    ImGui.Text((ImString)(sel.Bend switch
+                    {
+                        BendAxis.X => $"arc height {sel.HeightMeters:F2} m",
+                        BendAxis.Both => $"arc {sel.WidthMeters:F2} x {sel.HeightMeters:F2} m",
+                        _ => $"arc width {sel.WidthMeters:F2} m",
+                    }));
+                    if (sel.Bend == BendAxis.Both)
+                        ImGui.Text((ImString)$"capped at {MaxArcBoth} deg - past that the dome folds");
+                }
+                else
+                {
+                    ImGui.Text((ImString)"flat");
+                }
+
+                PushRedButton();
+                if (ImGui.Button((ImString)"Reset curvature"))
+                {
+                    sel.CurvatureDeg = 0;
+                    sel.Convex = false;
+                    sel.Bend = BendAxis.Y;
+                }
+                PopButtonPalette();
+
+                ImGui.TreePop();
+            }
         }
 
-        ImGui.Text((ImString)(sel.Bend switch
+        if (ImGui.TreeNode((ImString)"Light"))
         {
-            BendAxis.X => "bends across the height",
-            BendAxis.Both => "dome - bends across both",
-            _ => "bends across the width",
-        }));
+            bool le = LightEnabled;
+            if (ImGui.Checkbox((ImString)"Emit lights", ref le)) LightEnabled = le;
 
-        int maxArc = MaxArcFor(sel.Bend);
-        float cd = sel.CurvatureDeg;
-        if (NumberInput("Arc (deg)", ref cd, 0f, maxArc, 0.5f, "%.0f"))
-            sel.CurvatureDeg = Math.Clamp((int)MathF.Round(cd), 0, maxArc);
+            bool lon = sel.LightOn;
+            if (ImGui.Checkbox((ImString)"Light enabled", ref lon)) sel.LightOn = lon;
 
-        bool cvx = sel.Convex;
-        if (ImGui.Checkbox((ImString)"Convex (centre toward you)", ref cvx)) sel.Convex = cvx;
+            float li = sel.LightIntensity;
+            if (NumberInputFree("Light intensity", ref li, 0f, 0.02f, "%.2f"))
+                sel.LightIntensity = li;
 
-        if (sel.CurvatureDeg > 0)
-        {
-            float f = ChordFraction(sel.CurvatureDeg);
-            float cw = sel.Bend == BendAxis.X ? sel.WidthMeters : f * sel.WidthMeters;
-            float ch = sel.Bend == BendAxis.Y ? sel.HeightMeters : f * sel.HeightMeters;
-            ImGui.Text((ImString)$"chord {cw:F2} x {ch:F2} m");
-            ImGui.Text((ImString)(sel.Bend switch
+            PushRedButton();
+            if (ImGui.Button((ImString)"Reset light"))
             {
-                BendAxis.X => $"arc height {sel.HeightMeters:F2} m",
-                BendAxis.Both => $"arc {sel.WidthMeters:F2} x {sel.HeightMeters:F2} m",
-                _ => $"arc width {sel.WidthMeters:F2} m",
-            }));
-            if (sel.Bend == BendAxis.Both)
-                ImGui.Text((ImString)$"capped at {MaxArcBoth} deg - past that the dome folds");
+                LightEnabled = true;
+                sel.LightOn = true;
+                sel.LightIntensity = 0.25f;
+            }
+            PopButtonPalette();
+
+            ImGui.TreePop();
+        }
+    }
+
+    private static void DrawSettingsTab()
+    {
+        ImGui.SeparatorText((ImString)"Display");
+
+        if (ImGui.RadioButton((ImString)"In-world screens", WorldOn))
+            RequestDisplay?.Invoke(McDisplayMode.World);
+        ImGui.SameLine();
+        if (ImGui.RadioButton((ImString)"ImGui window", !WorldOn))
+            RequestDisplay?.Invoke(McDisplayMode.Window);
+
+        ImGui.SeparatorText((ImString)"Game output");
+
+        bool playing = McDebug.Texture;
+        if (ImGui.Button((ImString)(playing ? "Stop" : "Play")))
+        {
+            if (playing) McDebug.Texture = false;
+            else RequestPlay?.Invoke();
+        }
+        ImGui.SameLine();
+        ImGui.Text((ImString)(playing ? "running" : "stopped"));
+
+        if (Game is not { } game)
+        {
+            ImGui.Text((ImString)"no session");
         }
         else
         {
-            ImGui.Text((ImString)"flat");
+            if (!_pendingInit)
+            {
+                _pendingW = game.Width;
+                _pendingH = game.Height;
+                _pendingInit = true;
+            }
+
+            int pw = _pendingW, ph = _pendingH;
+            ImGui.SetNextItemWidth(180f);
+            if (ImGui.SliderInt((ImString)"Width", ref pw,
+                    McGameThread.MinWidth, McGameThread.MaxWidth)) _pendingW = pw;
+
+            ImGui.SetNextItemWidth(180f);
+            if (ImGui.SliderInt((ImString)"Height", ref ph,
+                    McGameThread.MinHeight, McGameThread.MaxHeight)) _pendingH = ph;
+
+            bool dirty = _pendingW != game.Width || _pendingH != game.Height;
+            if (!dirty) ImGui.BeginDisabled();
+            if (ImGui.Button((ImString)"Apply Resolution") && dirty)
+                game.RequestResize(_pendingW, _pendingH);
+            if (!dirty) ImGui.EndDisabled();
+
+            ImGui.SameLine();
+            if (ImGui.Button((ImString)"Default Resolution"))
+            {
+                _pendingW = McGameThread.DefaultWidth;
+                _pendingH = McGameThread.DefaultHeight;
+                game.RequestResize(_pendingW, _pendingH);
+            }
+
+            ImGui.Text((ImString)$"active {game.Width}x{game.Height}");
+
+            int fps = game.TargetFps;
+            ImGui.SetNextItemWidth(180f);
+            if (ImGui.SliderInt((ImString)"FPS Limit", ref fps,
+                    McGameThread.MinFps, McGameThread.MaxFps, (ImString)"%d"))
+                game.TargetFps = fps;
         }
 
-        // ---- light ----------------------------------------------------------
-        ImGui.SeparatorText((ImString)"Light");
+        float ls = (float)LookSensitivity;
+        if (NumberInput("MC look sens", ref ls, 0.1f, 3.0f, 0.01f, "%.2f"))
+            LookSensitivity = ls;
 
-        bool lon = sel.LightOn;
-        if (ImGui.Checkbox((ImString)"Light enabled", ref lon)) sel.LightOn = lon;
-
-        float li = sel.LightIntensity;
-        if (NumberInputFree("Light intensity", ref li, 0f, 0.02f, "%.2f")) sel.LightIntensity = li;
-
-        if (ImGui.Button((ImString)"Reset placement"))
-        {
-            sel.OffsetX = 0f; sel.OffsetY = 3f; sel.OffsetZ = 0f;
-            sel.RotXDeg = sel.RotYDeg = sel.RotZDeg = 0f;
-            sel.WidthMeters = 2f; sel.HeightMeters = 1.125f;
-            sel.CurvatureDeg = 0; sel.Convex = false; sel.Bend = BendAxis.Y;
-            sel.LightIntensity = 0.25f;
-            sel.LightOn = true;
-        }
-
-        // ---- global ---------------------------------------------------------
         ImGui.SeparatorText((ImString)"Global");
 
         bool interact = Interactive;
         if (ImGui.Checkbox((ImString)"Interactive", ref interact)) Interactive = interact;
-
-        bool le = LightEnabled;
-        if (ImGui.Checkbox((ImString)"Emit lights", ref le)) LightEnabled = le;
 
         float cutoff = MaxRenderDistanceM;
         if (NumberInput("Render cutoff (m)", ref cutoff, 10f, 100000f, 5f, "%.0f"))
@@ -2153,9 +2301,6 @@ internal static unsafe class McWorldScreen
             InputSensitivity = Math.Clamp(sens, 0.01f, 10.0f);
         ImGui.Text((ImString)"drag to adjust - Ctrl+click to type");
 
-        float ls = (float)LookSensitivity;
-        if (NumberInput("Look sens", ref ls, 0.1f, 3.0f, 0.01f, "%.2f")) LookSensitivity = ls;
-
         int stride = LightSampleStride, every = LightSampleEvery;
         ImGui.SetNextItemWidth(180f);
         if (ImGui.SliderInt((ImString)"Sample stride", ref stride, 1, 32)) LightSampleStride = stride;
@@ -2164,8 +2309,6 @@ internal static unsafe class McWorldScreen
 
         float sm = LightSmoothing;
         if (NumberInput("Smoothing", ref sm, 0.01f, 1f, 0.01f, "%.2f")) LightSmoothing = sm;
-
-        ImGui.End();
     }
 
     // ================= render technique =================

@@ -52,6 +52,14 @@ internal static class McMenu
     {
         if (!DebugOpen) return;
 
+        // Centre on first appearance, and keep the default height on screen.
+        float2 screen = float2.Unpack(Program.GetWindow().Size);
+        ImGui.SetNextWindowSize(new float2(420f, MathF.Min(560f, MathF.Max(280f, screen.Y - 80f))),
+                                ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowPos(ImGui.GetMainViewport().Pos + screen * 0.5f,
+                               ImGuiCond.FirstUseEver,
+                               new float2?(new float2(0.5f, 0.5f)));
+
         ImGui.SetNextWindowSize(new float2(470, 660), ImGuiCond.FirstUseEver);
         if (!ImGui.Begin((ImString)"Minecraft Debug", ref DebugOpen, ImGuiWindowFlags.None))
         { ImGui.End(); return; }
