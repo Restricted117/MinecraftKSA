@@ -29,6 +29,9 @@ internal static class McMenu
         var mod = _owner;
         if (mod is null) return;
 
+        if (Program.IsEditorOpen)
+            return;
+
         if (!_loggedFirstDraw)
         {
             _loggedFirstDraw = true;
