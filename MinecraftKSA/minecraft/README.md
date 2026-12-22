@@ -1,1 +1,1 @@
-dlls from minecraft get copied to here
+Must build the minecraft shared library in [in this directory](https://github.com/Restricted117/MinecraftKSA/tree/master/minecraft) before building the .NET portion of the project. The dlls get copied here automatically.
