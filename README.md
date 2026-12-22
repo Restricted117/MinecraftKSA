@@ -34,10 +34,11 @@ enabled = true
 ### IVA Screen
 ![IVA Screen](https://github.com/Restricted117/MinecraftKSA/blob/master/images/normalIVA.png?raw=true)
 
-### Part wide Curved Screen
+### IVA wide Curved Screen
 ![Part wide Curved Screen](https://github.com/Restricted117/MinecraftKSA/blob/master/images/ultraWideIVA.png?raw=true)
 
 ### Scaled Screens
+Can be scaled using the in game scaling tool
 ![Scaled Screens](https://github.com/Restricted117/MinecraftKSA/blob/master/images/scaledScreens.png?raw=true)
 
 ### Screen Lighting
