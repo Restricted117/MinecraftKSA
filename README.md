@@ -9,19 +9,19 @@ The minecraft portion of this project was made by [degradka](https://github.com/
 ## Gallery
 
 ### Part Screen
-![Part Screen]()
+![Part Screen](https://github.com/Restricted117/MinecraftKSA/blob/master/images/partScreen.png?raw=true)
 
 ### IVA Screen
-![IVA Screen]()
+![IVA Screen](https://github.com/Restricted117/MinecraftKSA/blob/master/images/normalIVA.png?raw=true)
 
 ### Part wide Curved Screen
-![Part wide Curved Screen]()
+![Part wide Curved Screen](https://github.com/Restricted117/MinecraftKSA/blob/master/images/ultraWideIVA.png?raw=true)
 
 ### Scaled Screens
-![Scaled Screens]()
+![Scaled Screens](https://github.com/Restricted117/MinecraftKSA/blob/master/images/scaledScreens.png?raw=true)
 
 ### Screen Lighting
-![Screen Lighting]()
+![Screen Lighting](https://github.com/Restricted117/MinecraftKSA/blob/master/images/lighting.png?raw=true)
 
 ## Building (windows)
 1. This project targets net10.0. You must have the .NET 10 SDK installed.
