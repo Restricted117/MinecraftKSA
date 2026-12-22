@@ -47,7 +47,7 @@ Can be scaled using the in game scaling tool
 ## Building (windows)
 1. This project targets net10.0. You must have the .NET 10 SDK installed.
 2. Kitten Space Agency: Must be installed at the default path (C:\Program Files\Kitten Space Agency) so the local assembly references (KSA.dll, Brutal.*.dll, Planet.*.dll) can resolve.
-3. Must build the minecraft shared library in [](in this directory) before building the .NET portion of the project.
+3. Must build the minecraft shared library in [in this directory](https://github.com/Restricted117/MinecraftKSA/tree/master/minecraft) before building the .NET portion of the project.
 4. Ensure that the /MinecraftKSA/MinecraftKSA/minecraft directory has the dlls from step 3 (should be copied automatically).
 5. Open a terminal in the MinecraftKSA project directory and run:
 
