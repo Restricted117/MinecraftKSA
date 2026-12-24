@@ -1,4 +1,4 @@
-**Last tested KSA version for latest release: v2026.12.7.6067**
+**Last tested KSA version for latest release: v2026.12.16.6121**
 
 ## MinecraftKSA
 MinecraftKSA is a KSA mod that adds a vehicle part that is an in world screen that allows you to play minecraft on it. You can also spawn floating screens using the Minecraft tab on the menu bar. This mod uses a version of [minecraft rewritten in C](https://github.com/degradka/mc-classic-c).
